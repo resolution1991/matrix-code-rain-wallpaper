@@ -21,27 +21,45 @@ enum FullscreenCoverageMonitor {
         }
     }
 
+    /// Converts one *AppKit* screen frame into the WindowServer *global* coordinate
+    /// space used by `CGWindowListCopyWindowInfo` (`kCGWindowBounds`).
+    ///
+    /// The WindowServer global space has its origin at the TOP-LEFT of the PRIMARY
+    /// (menu-bar) display, with y increasing downward. `CGDisplayBounds(CGMainDisplayID())`
+    /// is expressed in that same space, so it is the correct anchor. AppKit screen
+    /// frames use a bottom-left origin on the same primary display, so each frame only
+    /// needs a vertical flip about the primary display's height; the x axis is already
+    /// aligned horizontally.
+    ///
+    /// Anchoring at the union of *all* screens (the previous approach) produced a
+    /// different space whenever a secondary display extended above or to the left of
+    /// the primary display, which made the fullscreen-coverage comparison fail there.
+    static func windowSpaceFrame(screenFrame: CGRect, primaryDisplayBounds: CGRect) -> CGRect {
+        CGRect(
+            x: screenFrame.minX - primaryDisplayBounds.minX,
+            y: primaryDisplayBounds.height - screenFrame.maxY,
+            width: screenFrame.width,
+            height: screenFrame.height
+        )
+    }
+
     private static func screenRectsInWindowCoordinates() -> [CGRect] {
         let screens = NSScreen.screens
-        guard let firstFrame = screens.first?.frame else {
+        guard !screens.isEmpty else {
             return []
         }
 
-        let union = screens.dropFirst().reduce(firstFrame) { partial, screen in
-            partial.union(screen.frame)
+        let primaryBounds = CGDisplayBounds(CGMainDisplayID())
+        guard primaryBounds.width > 0, primaryBounds.height > 0 else {
+            return []
         }
 
         return screens.map { screen in
-            CGRect(
-                x: screen.frame.minX - union.minX,
-                y: union.maxY - screen.frame.maxY,
-                width: screen.frame.width,
-                height: screen.frame.height
-            )
+            windowSpaceFrame(screenFrame: screen.frame, primaryDisplayBounds: primaryBounds)
         }
     }
 
-    private static func covers(screen: CGRect, with windowInfo: [String: Any]) -> Bool {
+    static func covers(screen: CGRect, with windowInfo: [String: Any]) -> Bool {
         guard
             let layer = windowInfo[kCGWindowLayer as String] as? Int,
             layer == 0,

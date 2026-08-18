@@ -50,6 +50,48 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         var size: SIMD2<Float>
     }
 
+    /// Immutable, per-device glyph assets shared by every per-screen renderer so the
+    /// atlas/rasterization and the UV vertex buffer are built once per Metal device
+    /// rather than once per wallpaper window.
+    private struct GlyphAtlas {
+        let texture: MTLTexture
+        let uvs: [GlyphUV]
+        let uvBuffer: MTLBuffer
+    }
+
+    private static let atlasCacheLock = NSLock()
+    private static var atlasCache: [ObjectIdentifier: GlyphAtlas] = [:]
+
+    private static func sharedAtlas(device: MTLDevice) -> GlyphAtlas {
+        let key = ObjectIdentifier(device)
+
+        atlasCacheLock.lock()
+        defer { atlasCacheLock.unlock() }
+
+        if let cached = atlasCache[key] {
+            return cached
+        }
+
+        let texture = Self.makeGlyphAtlas(
+            device: device,
+            symbols: Self.glyphSymbols,
+            cellSize: Self.atlasCellSize,
+            columns: Self.atlasColumns
+        )
+        let uvs = Self.makeGlyphUVs(
+            symbolCount: Self.glyphSymbols.count,
+            cellSize: Self.atlasCellSize,
+            columns: Self.atlasColumns
+        )
+        let uvBuffer = uvs.withUnsafeBytes { bytes in
+            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)!
+        }
+
+        let atlas = GlyphAtlas(texture: texture, uvs: uvs, uvBuffer: uvBuffer)
+        atlasCache[key] = atlas
+        return atlas
+    }
+
     private struct ClockLayout {
         var origin: SIMD2<Float>
         var size: SIMD2<Float>
@@ -310,7 +352,7 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         ":": ["0", "1", "0", "1", "0"]
     ]
 
-    private let glyphSymbols = Array(
+    private static let glyphSymbols = Array(
         "アイウエオカキクケコサシスセソタチツテトナニヌネノ" +
         "ハヒフヘホマミムメモヤユヨラリルレロワヲン" +
         "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ" +
@@ -341,8 +383,8 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
     private let clockGlyphMutationBatchInterval: TimeInterval = 0.25
     private let clockGlyphMutationSpread: Float = 6.0
     private let clockTextCheckSafetyMargin: TimeInterval = 0.05
-    private let atlasCellSize = 64
-    private let atlasColumns = 16
+    private static let atlasCellSize = 64
+    private static let atlasColumns = 16
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
@@ -450,16 +492,10 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
             fatalError("Unable to build Metal pipeline: \(error)")
         }
 
-        atlasTexture = Self.makeGlyphAtlas(device: device, symbols: glyphSymbols, cellSize: atlasCellSize, columns: atlasColumns)
-        let generatedGlyphUVs = Self.makeGlyphUVs(symbolCount: glyphSymbols.count, cellSize: atlasCellSize, columns: atlasColumns)
-        glyphUVs = generatedGlyphUVs
-
-        guard let glyphUVBuffer = generatedGlyphUVs.withUnsafeBytes({ bytes in
-            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
-        }) else {
-            fatalError("Unable to create glyph UV buffer")
-        }
-        self.glyphUVBuffer = glyphUVBuffer
+        let sharedAtlas = Self.sharedAtlas(device: device)
+        atlasTexture = sharedAtlas.texture
+        glyphUVs = sharedAtlas.uvs
+        glyphUVBuffer = sharedAtlas.uvBuffer
 
         super.init()
 
@@ -1054,7 +1090,7 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         color: SIMD4<Float>,
         into instances: inout [GlyphInstance]
     ) {
-        let index = max(0, min(glyphSymbols.count - 1, glyphIndex))
+        let index = max(0, min(Self.glyphSymbols.count - 1, glyphIndex))
         let uv = glyphUVs[index]
 
         instances.append(
@@ -1142,7 +1178,7 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
     }
 
     private func randomGlyphIndex() -> Int {
-        random.nextIndex(count: glyphSymbols.count)
+        random.nextIndex(count: Self.glyphSymbols.count)
     }
 
     private func markRainColumnStaticDirty() {

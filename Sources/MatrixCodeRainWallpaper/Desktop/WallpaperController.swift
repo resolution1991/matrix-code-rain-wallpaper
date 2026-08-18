@@ -5,24 +5,28 @@ final class WallpaperController: NSObject {
     private var fullscreenCheckTimer: Timer?
     private var fullscreenDebounceTimer: Timer?
     private var fullscreenNotificationObservers: [NSObjectProtocol] = []
+    private var fullscreenCheckInFlight = false
     private var powerCheckTimer: Timer?
     private var powerObservation: PowerSourceMonitor.Observation?
     private var powerCheckInFlight = false
+    private var displaySleepObservers: [NSObjectProtocol] = []
     private var appliedPauseState: Bool?
     private var appliedWallpaperHiddenState: Bool?
     private(set) var settings = SettingsStore.load()
     private(set) var isManuallyPaused = false
     private(set) var isPausedForFullscreen = false
     private(set) var isPausedForPower = false
+    private(set) var isPausedForDisplaySleep = false
 
     var isEffectivelyPaused: Bool {
-        isManuallyPaused || isPausedForFullscreen || isPausedForPower
+        isManuallyPaused || isPausedForFullscreen || isPausedForPower || isPausedForDisplaySleep
     }
 
     func start() {
         synchronizeLaunchAtLoginState()
         configureFullscreenMonitoring()
         configurePowerMonitoring()
+        configureDisplaySleepMonitoring()
         updateFullscreenPauseState()
         updatePowerPauseState()
         rebuildWindows()
@@ -39,11 +43,14 @@ final class WallpaperController: NSObject {
         fullscreenCheckTimer = nil
         fullscreenDebounceTimer?.invalidate()
         fullscreenDebounceTimer = nil
+        fullscreenCheckInFlight = false
         removeFullscreenNotificationObservers()
         powerCheckTimer?.invalidate()
         powerCheckTimer = nil
         powerObservation?.invalidate()
         powerObservation = nil
+        removeDisplaySleepObservers()
+        isPausedForDisplaySleep = false
         NotificationCenter.default.removeObserver(self)
         closeWindows()
     }
@@ -112,6 +119,7 @@ final class WallpaperController: NSObject {
         fullscreenCheckTimer = nil
         fullscreenDebounceTimer?.invalidate()
         fullscreenDebounceTimer = nil
+        fullscreenCheckInFlight = false
         removeFullscreenNotificationObservers()
 
         guard settings.pauseWhenAllScreensAreFullscreen else {
@@ -214,8 +222,31 @@ final class WallpaperController: NSObject {
             return
         }
 
-        isPausedForFullscreen = FullscreenCoverageMonitor.areAllScreensCoveredByFullscreenWindows()
-        applyPauseState()
+        guard !fullscreenCheckInFlight else {
+            return
+        }
+
+        fullscreenCheckInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let covered = FullscreenCoverageMonitor.areAllScreensCoveredByFullscreenWindows()
+
+            DispatchQueue.main.async {
+                guard let self else {
+                    return
+                }
+
+                self.fullscreenCheckInFlight = false
+
+                guard self.settings.pauseWhenAllScreensAreFullscreen else {
+                    self.isPausedForFullscreen = false
+                    self.applyPauseState()
+                    return
+                }
+
+                self.isPausedForFullscreen = covered
+                self.applyPauseState()
+            }
+        }
     }
 
     private func updatePowerPauseState() {
@@ -294,5 +325,72 @@ final class WallpaperController: NSObject {
     @objc private func screenParametersChanged(_ notification: Notification) {
         rebuildWindows()
         updateFullscreenPauseState()
+    }
+
+    // MARK: - Display sleep / wake
+
+    /// Holds back rendering and periodic checks while the display is asleep, so the
+    /// fullscreen and power timers (which would otherwise keep firing) and the build-up
+    /// of new frames do no wasted work during that idle period.
+    private func configureDisplaySleepMonitoring() {
+        removeDisplaySleepObservers()
+
+        let center = NSWorkspace.shared.notificationCenter
+        displaySleepObservers = [
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.displayDidSleep()
+            },
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.displayDidWake()
+            }
+        ]
+    }
+
+    private func removeDisplaySleepObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        displaySleepObservers.forEach { center.removeObserver($0) }
+        displaySleepObservers.removeAll()
+    }
+
+    private func displayDidSleep() {
+        guard !isPausedForDisplaySleep else {
+            return
+        }
+
+        isPausedForDisplaySleep = true
+        suspendPeriodicTimers()
+        applyPauseState()
+    }
+
+    private func displayDidWake() {
+        guard isPausedForDisplaySleep else {
+            return
+        }
+
+        isPausedForDisplaySleep = false
+        rearmPeriodicTimers()
+        updateFullscreenPauseState()
+        updatePowerPauseState()
+        applyPauseState()
+    }
+
+    private func suspendPeriodicTimers() {
+        fullscreenCheckTimer?.invalidate()
+        fullscreenCheckTimer = nil
+        fullscreenDebounceTimer?.invalidate()
+        fullscreenDebounceTimer = nil
+        fullscreenCheckInFlight = false
+        powerCheckTimer?.invalidate()
+        powerCheckTimer = nil
+    }
+
+    private func rearmPeriodicTimers() {
+        if settings.pauseWhenAllScreensAreFullscreen {
+            configureFullscreenMonitoring()
+        }
+
+        if settings.pauseWhenOnBattery {
+            configurePowerMonitoring()
+        }
     }
 }

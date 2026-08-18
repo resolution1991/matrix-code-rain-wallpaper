@@ -14,6 +14,11 @@ let package = Package(
         .executableTarget(
             name: "MatrixCodeRainWallpaper",
             path: "Sources/MatrixCodeRainWallpaper"
+        ),
+        .testTarget(
+            name: "MatrixCodeRainWallpaperTests",
+            dependencies: ["MatrixCodeRainWallpaper"],
+            path: "Tests/MatrixCodeRainWallpaperTests"
         )
     ]
 )

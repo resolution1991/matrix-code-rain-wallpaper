@@ -1,6 +1,6 @@
 # Matrix code rain wallpaper
 
-当前基线版本 / Current baseline version: **0.5.0**
+当前基线版本 / Current baseline version: **0.5.1**
 
 ## 中文
 
@@ -16,6 +16,13 @@
 - 支持开机自启动、全屏自动暂停和离电自动暂停。
 - 所有设置通过 `UserDefaults` 自动保存。
 - 使用自定义应用图标和菜单栏图标。
+
+### 0.5.1 更新
+
+- 共享同一 Metal 设备上的字形图集和 UV 缓冲，减少多屏窗口的重复初始化。
+- 显示器休眠时暂停周期性全屏/电源检查，唤醒后自动恢复。
+- 将全屏检测移出主线程，并修复主屏上方、左侧副屏的坐标换算。
+- 增加全屏覆盖几何测试和统一的 macOS 启动/验证入口。
 
 ### 0.5.0 更新
 
@@ -55,6 +62,13 @@ dist/Matrix code rain wallpaper.app
 - Persistent settings through `UserDefaults`.
 - Custom application and menu-bar icons.
 
+### What's New in 0.5.1
+
+- Shared the Metal glyph atlas and UV buffer per device to avoid repeated initialization across wallpaper windows.
+- Suspended periodic fullscreen and power checks while displays sleep, then re-armed them on wake.
+- Moved fullscreen detection off the main thread and fixed coordinate conversion for displays above or left of the primary display.
+- Added fullscreen-coverage geometry tests and a reproducible macOS launch/verification entrypoint.
+
 ### What's New in 0.5.0
 
 - Added a digital-clock visibility toggle.
@@ -77,6 +91,16 @@ The packaged application is generated at:
 ```text
 dist/Matrix code rain wallpaper.app
 ```
+
+### Run tests
+
+```sh
+Scripts/test.sh
+```
+
+`Scripts/test.sh` runs the Swift Testing suite. It works out of the box under a
+full Xcode toolchain, and transparently adds the Swift Testing framework paths
+when building with the standalone Command Line Tools.
 
 ## Project Structure
 
