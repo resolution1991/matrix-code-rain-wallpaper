@@ -1,58 +1,79 @@
 import AppKit
 
+@MainActor
 final class WallpaperController: NSObject {
-    private var windows: [WallpaperWindow] = []
+    private var windows: [WallpaperDisplayID: WallpaperWindow] = [:]
     private var fullscreenCheckTimer: Timer?
     private var fullscreenDebounceTimer: Timer?
     private var fullscreenNotificationObservers: [NSObjectProtocol] = []
-    private var fullscreenCheckInFlight = false
+    private var fullscreenCheckID: UUID?
+    private var fullyCoveredScreens: Set<WallpaperDisplayID> = []
     private var powerCheckTimer: Timer?
     private var powerObservation: PowerSourceMonitor.Observation?
-    private var powerCheckInFlight = false
+    private var powerChecks = PowerCheckRequests()
     private var displaySleepObservers: [NSObjectProtocol] = []
-    private var appliedPauseState: Bool?
+    private var clockObservers: [NSObjectProtocol] = []
     private var appliedWallpaperHiddenState: Bool?
+    private var isRunning = false
     private(set) var settings = SettingsStore.load()
+    private lazy var rainPool: SynchronizedRainRenderers? = settings.synchronizesRain ? SynchronizedRainRenderers() : nil
+    private lazy var clockMosaic: ClockMosaic? = settings.showsDigitalClock ? ClockMosaic() : nil
     private(set) var isManuallyPaused = false
-    private(set) var isPausedForFullscreen = false
-    private(set) var isPausedForPower = false
-    private(set) var isPausedForDisplaySleep = false
+    private var isPausedForPower = false
+    private var isPausedForDisplaySleep = false
+    private(set) var displayPlayback: [WallpaperDisplayID: WallpaperDisplayPlayback] = [:]
 
-    var isEffectivelyPaused: Bool {
-        isManuallyPaused || isPausedForFullscreen || isPausedForPower || isPausedForDisplaySleep
+    private var pausePolicy: WallpaperPausePolicy {
+        WallpaperPausePolicy(manual: isManuallyPaused, battery: isPausedForPower, displaySleep: isPausedForDisplaySleep)
     }
 
     func start() {
+        guard !isRunning else { return }
+        isRunning = true
         synchronizeLaunchAtLoginState()
         configureFullscreenMonitoring()
         configurePowerMonitoring()
         configureDisplaySleepMonitoring()
+        installClockObservers()
         updateFullscreenPauseState()
         updatePowerPauseState()
-        rebuildWindows()
+        updateScreenWindows()
+        applyPauseState()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screenParametersChanged),
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(wallpaperOcclusionChanged),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: nil
+        )
     }
 
     func stop() {
+        isRunning = false
         fullscreenCheckTimer?.invalidate()
         fullscreenCheckTimer = nil
         fullscreenDebounceTimer?.invalidate()
         fullscreenDebounceTimer = nil
-        fullscreenCheckInFlight = false
+        resetFullscreenCoverage()
         removeFullscreenNotificationObservers()
         powerCheckTimer?.invalidate()
         powerCheckTimer = nil
         powerObservation?.invalidate()
         powerObservation = nil
+        powerChecks.cancel()
         removeDisplaySleepObservers()
+        clockObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        clockObservers.removeAll()
         isPausedForDisplaySleep = false
+        isPausedForPower = false
         NotificationCenter.default.removeObserver(self)
         closeWindows()
+        displayPlayback.removeAll()
     }
 
     @discardableResult
@@ -66,7 +87,7 @@ final class WallpaperController: NSObject {
         self.settings = settings
         SettingsStore.save(settings)
 
-        if previousSettings.pauseWhenAllScreensAreFullscreen != settings.pauseWhenAllScreensAreFullscreen {
+        if previousSettings.pauseWhenFullscreen != settings.pauseWhenFullscreen {
             configureFullscreenMonitoring()
             updateFullscreenPauseState()
         }
@@ -76,9 +97,17 @@ final class WallpaperController: NSObject {
             updatePowerPauseState()
         }
 
-        if previousSettings.showsDigitalClock != settings.showsDigitalClock ||
+        let syncChanged = previousSettings.synchronizesRain != settings.synchronizesRain
+        if syncChanged {
+            rainPool = settings.synchronizesRain ? SynchronizedRainRenderers() : nil
+        }
+        if previousSettings.showsDigitalClock != settings.showsDigitalClock {
+            clockMosaic = settings.showsDigitalClock ? ClockMosaic() : nil
+        }
+        if syncChanged ||
+            previousSettings.showsDigitalClock != settings.showsDigitalClock ||
             previousSettings.rainDensity != settings.rainDensity {
-            windows.forEach { $0.updateVisualSettings(settings) }
+            windows.values.forEach { $0.updateVisualSettings(settings, clockMosaic: clockMosaic, pool: rainPool) }
         }
 
         applyPauseState()
@@ -94,23 +123,35 @@ final class WallpaperController: NSObject {
         applyPauseState()
     }
 
-    func rebuildWindows() {
-        closeWindows()
-        windows = NSScreen.screens.map { screen in
-            let window = WallpaperWindow(
-                screen: screen,
-                isPaused: isEffectivelyPaused,
-                settings: settings
-            )
-            return window
+    private func updateScreenWindows() {
+        let displays = NSScreen.screens.map { (WallpaperDisplayID($0), $0) }
+        let connectedIDs = Set(displays.map { $0.0 })
+        for id in Set(windows.keys).subtracting(connectedIDs) {
+            let removed = windows.removeValue(forKey: id)
+            removed?.pauseAnimation()
+            removed?.close()
         }
-        applyPauseState()
+
+        let isPaused = pausePolicy.globalReason != nil
+        for (id, screen) in displays {
+            if let existing = windows[id] {
+                existing.updateDisplay(screen, settings: settings, clock: clockMosaic)
+            } else {
+                let window = WallpaperWindow(
+                    screen: screen, isPaused: isPaused, settings: settings, clockMosaic: clockMosaic, pool: rainPool
+                )
+                windows[id] = window
+                if !isPausedForPower { window.showWallpaper() }
+            }
+        }
     }
 
     private func closeWindows() {
-        windows.forEach { $0.close() }
+        for window in windows.values {
+            window.pauseAnimation()
+            window.close()
+        }
         windows.removeAll()
-        appliedPauseState = nil
         appliedWallpaperHiddenState = nil
     }
 
@@ -119,13 +160,10 @@ final class WallpaperController: NSObject {
         fullscreenCheckTimer = nil
         fullscreenDebounceTimer?.invalidate()
         fullscreenDebounceTimer = nil
-        fullscreenCheckInFlight = false
+        resetFullscreenCoverage()
         removeFullscreenNotificationObservers()
 
-        guard settings.pauseWhenAllScreensAreFullscreen else {
-            isPausedForFullscreen = false
-            return
-        }
+        guard settings.pauseWhenFullscreen, !isPausedForDisplaySleep else { return }
 
         installFullscreenNotificationObservers()
 
@@ -155,7 +193,7 @@ final class WallpaperController: NSObject {
 
         fullscreenNotificationObservers = notifications.map { name in
             workspaceCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.scheduleFullscreenStateUpdate()
+                MainActor.assumeIsolated { self?.scheduleFullscreenStateUpdate() }
             }
         }
     }
@@ -167,9 +205,7 @@ final class WallpaperController: NSObject {
     }
 
     private func scheduleFullscreenStateUpdate() {
-        guard settings.pauseWhenAllScreensAreFullscreen else {
-            return
-        }
+        guard settings.pauseWhenFullscreen, !isPausedForDisplaySleep else { return }
 
         fullscreenDebounceTimer?.invalidate()
 
@@ -190,12 +226,13 @@ final class WallpaperController: NSObject {
         powerCheckTimer = nil
         powerObservation?.invalidate()
         powerObservation = nil
-        powerCheckInFlight = false
+        powerChecks.cancel()
 
         guard settings.pauseWhenOnBattery else {
             isPausedForPower = false
             return
         }
+        guard !isPausedForDisplaySleep else { return }
 
         powerObservation = PowerSourceMonitor.observeChanges { [weak self] in
             DispatchQueue.main.async {
@@ -216,88 +253,84 @@ final class WallpaperController: NSObject {
     }
 
     private func updateFullscreenPauseState() {
-        guard settings.pauseWhenAllScreensAreFullscreen else {
-            isPausedForFullscreen = false
-            applyPauseState()
-            return
+        guard settings.pauseWhenFullscreen, !isPausedForDisplaySleep,
+              fullscreenCheckID == nil else { return }
+        let primary = CGDisplayBounds(CGMainDisplayID())
+        let screens = primary.width > 0 && primary.height > 0 ? NSScreen.screens : []
+        let ids = screens.map(WallpaperDisplayID.init)
+        let frames = screens.map {
+            FullscreenCoverageMonitor.windowSpaceFrame(screenFrame: $0.frame, primaryDisplayBounds: primary)
         }
 
-        guard !fullscreenCheckInFlight else {
-            return
-        }
-
-        fullscreenCheckInFlight = true
+        let checkID = UUID()
+        fullscreenCheckID = checkID
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let covered = FullscreenCoverageMonitor.areAllScreensCoveredByFullscreenWindows()
+            let covered = FullscreenCoverageMonitor.fullyCoveredScreens(in: frames)
 
             DispatchQueue.main.async {
-                guard let self else {
-                    return
-                }
-
-                self.fullscreenCheckInFlight = false
-
-                guard self.settings.pauseWhenAllScreensAreFullscreen else {
-                    self.isPausedForFullscreen = false
-                    self.applyPauseState()
-                    return
-                }
-
-                self.isPausedForFullscreen = covered
+                guard let self, self.fullscreenCheckID == checkID else { return }
+                self.fullscreenCheckID = nil
+                self.fullyCoveredScreens = Set(covered.map { ids[$0] })
                 self.applyPauseState()
             }
         }
     }
 
+    private func resetFullscreenCoverage() {
+        fullscreenCheckID = nil
+        fullyCoveredScreens.removeAll()
+    }
+
     private func updatePowerPauseState() {
-        guard settings.pauseWhenOnBattery else {
-            isPausedForPower = false
-            applyPauseState()
-            return
-        }
-
-        guard !powerCheckInFlight else {
-            return
-        }
-
-        powerCheckInFlight = true
+        guard isRunning, settings.pauseWhenOnBattery, !isPausedForDisplaySleep,
+              let id = powerChecks.begin() else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let isConnected = PowerSourceMonitor.isPowerAdapterConnected
 
             DispatchQueue.main.async {
-                guard let self else {
+                guard let self else { return }
+                switch self.powerChecks.finish(id) {
+                case .discard:
                     return
+                case .recheck:
+                    self.updatePowerPauseState()
+                case .apply:
+                    self.isPausedForPower = !isConnected
+                    self.applyPauseState()
                 }
-
-                self.powerCheckInFlight = false
-                self.isPausedForPower = self.settings.pauseWhenOnBattery && !isConnected
-                self.applyPauseState()
             }
         }
     }
 
     private func applyPauseState() {
-        let shouldPause = isEffectivelyPaused
+        let policy = pausePolicy
         let shouldHideWallpaper = isPausedForPower
 
-        if appliedPauseState != shouldPause {
-            if shouldPause {
-                windows.forEach { $0.pauseAnimation() }
-            } else {
-                windows.forEach { $0.resumeAnimation() }
-            }
-
-            appliedPauseState = shouldPause
+        var playback: [WallpaperDisplayID: WallpaperDisplayPlayback] = [:]
+        var pausedWindows: [WallpaperWindow] = []
+        for (id, window) in windows {
+            let reason = policy.reason(
+                fullyCovered: fullyCoveredScreens.contains(id),
+                isVisible: window.occlusionState.contains(.visible)
+            )
+            playback[id] = WallpaperDisplayPlayback(name: window.displayName, pauseReason: reason)
+            if reason != nil { pausedWindows.append(window) }
+            else { window.resumeAnimation() }
+        }
+        // Resume new visible outputs before pausing old ones so a shared scene keeps its clock.
+        pausedWindows.forEach { $0.pauseAnimation() }
+        if displayPlayback != playback {
+            displayPlayback = playback
+            PerformanceCapture.active?.updatePlayback(playback)
         }
 
         if appliedWallpaperHiddenState != shouldHideWallpaper {
-            if shouldHideWallpaper {
-                windows.forEach { $0.hideWallpaper() }
-            } else {
-                windows.forEach { $0.showWallpaper() }
-            }
-
             appliedWallpaperHiddenState = shouldHideWallpaper
+            if shouldHideWallpaper {
+                windows.values.forEach { $0.hideWallpaper() }
+            } else {
+                windows.values.forEach { $0.showWallpaper() }
+            }
         }
     }
 
@@ -323,8 +356,27 @@ final class WallpaperController: NSObject {
     }
 
     @objc private func screenParametersChanged(_ notification: Notification) {
-        rebuildWindows()
+        resetFullscreenCoverage()
+        updateScreenWindows()
+        applyPauseState()
         updateFullscreenPauseState()
+    }
+
+    @objc private func wallpaperOcclusionChanged(_ notification: Notification) {
+        guard settings.pauseWhenFullscreen, !isPausedForDisplaySleep,
+              let window = notification.object as? WallpaperWindow,
+              windows[window.displayID] === window else { return }
+        applyPauseState()
+        scheduleFullscreenStateUpdate()
+    }
+
+    private func installClockObservers() {
+        let changes: [Notification.Name] = [.NSSystemClockDidChange, .NSSystemTimeZoneDidChange]
+        clockObservers = changes.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clockMosaic?.invalidateWallTime() }
+            }
+        }
     }
 
     // MARK: - Display sleep / wake
@@ -338,10 +390,10 @@ final class WallpaperController: NSObject {
         let center = NSWorkspace.shared.notificationCenter
         displaySleepObservers = [
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.displayDidSleep()
+                MainActor.assumeIsolated { self?.displayDidSleep() }
             },
             center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.displayDidWake()
+                MainActor.assumeIsolated { self?.displayDidWake() }
             }
         ]
     }
@@ -363,6 +415,7 @@ final class WallpaperController: NSObject {
     }
 
     private func displayDidWake() {
+        clockMosaic?.invalidateWallTime()
         guard isPausedForDisplaySleep else {
             return
         }
@@ -379,13 +432,14 @@ final class WallpaperController: NSObject {
         fullscreenCheckTimer = nil
         fullscreenDebounceTimer?.invalidate()
         fullscreenDebounceTimer = nil
-        fullscreenCheckInFlight = false
+        resetFullscreenCoverage()
         powerCheckTimer?.invalidate()
         powerCheckTimer = nil
+        powerChecks.cancel()
     }
 
     private func rearmPeriodicTimers() {
-        if settings.pauseWhenAllScreensAreFullscreen {
+        if settings.pauseWhenFullscreen {
             configureFullscreenMonitoring()
         }
 

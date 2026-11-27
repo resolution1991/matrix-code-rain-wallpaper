@@ -1,4 +1,3 @@
-import AppKit
 import Metal
 import MetalKit
 import QuartzCore
@@ -9,26 +8,15 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         var centerX: Float
         var headY: Float
         var speed: Float
-        var length: Int
-        var fontSize: Float
+        var lengthInCells: Float
         var cellHeight: Float
         var inverseCellHeight: Float
         var tailDistance: Float
         var glyphSize: SIMD2<Float>
+        var glyphUVOffset: UInt32
         var depthBrightness: Float
         var rowCount: Int
         var glyphOffset: Int
-    }
-
-    private struct ClockGlyph {
-        var glyphIndex: Int
-        var whiteness: Float
-        var nextMutationTime: TimeInterval
-    }
-
-    private struct ClockCluster {
-        var isLit: Bool
-        var glyphs: [ClockGlyph]
     }
 
     private struct GlyphInstance {
@@ -45,118 +33,100 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         var glyphInfo: SIMD4<UInt32>
     }
 
-    private struct GlyphUV {
+    struct GlyphUV {
         var origin: SIMD2<Float>
         var size: SIMD2<Float>
     }
 
-    /// Immutable, per-device glyph assets shared by every per-screen renderer so the
-    /// atlas/rasterization and the UV vertex buffer are built once per Metal device
-    /// rather than once per wallpaper window.
-    private struct GlyphAtlas {
-        let texture: MTLTexture
-        let uvs: [GlyphUV]
-        let uvBuffer: MTLBuffer
+    private struct RenderResourceKey: Hashable {
+        let deviceID: ObjectIdentifier
+        let pixelFormat: MTLPixelFormat
     }
 
-    private static let atlasCacheLock = NSLock()
-    private static var atlasCache: [ObjectIdentifier: GlyphAtlas] = [:]
+    private struct RenderResources {
+        let texture: MTLTexture
+        let clockUVs: [GlyphUV]
+        let rainUVBuffer: MTLBuffer
+        let rainPipeline: MTLRenderPipelineState
+        let clockGlyphPipeline: MTLRenderPipelineState
+        let compositePipeline: MTLRenderPipelineState
+        let presentationPipeline: MTLRenderPipelineState
+    }
 
-    private static func sharedAtlas(device: MTLDevice) -> GlyphAtlas {
-        let key = ObjectIdentifier(device)
+    private static let resourceLock = NSLock()
+    private static var resources: [RenderResourceKey: RenderResources] = [:]
+    private static var libraries: [ObjectIdentifier: MTLLibrary] = [:]
 
-        atlasCacheLock.lock()
-        defer { atlasCacheLock.unlock() }
+    private static func sharedResources(device: MTLDevice, pixelFormat: MTLPixelFormat) -> RenderResources {
+        let key = RenderResourceKey(deviceID: ObjectIdentifier(device), pixelFormat: pixelFormat)
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
+        if let cached = resources[key] { return cached }
 
-        if let cached = atlasCache[key] {
-            return cached
+        let library: MTLLibrary
+        if let existing = libraries[key.deviceID] {
+            library = existing
+        } else {
+            do {
+                library = try device.makeLibrary(source: shaderSource, options: nil)
+            } catch {
+                fatalError("Unable to compile Metal shaders: \(error)")
+            }
+            libraries[key.deviceID] = library
         }
 
-        let texture = Self.makeGlyphAtlas(
-            device: device,
-            symbols: Self.glyphSymbols,
-            cellSize: Self.atlasCellSize,
-            columns: Self.atlasColumns
-        )
-        let uvs = Self.makeGlyphUVs(
-            symbolCount: Self.glyphSymbols.count,
-            cellSize: Self.atlasCellSize,
-            columns: Self.atlasColumns
-        )
-        let uvBuffer = uvs.withUnsafeBytes { bytes in
+        func pipeline(vertex: String, fragment: String, premultiplied: Bool = false, blending: Bool = true) -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: vertex)
+            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            let color = descriptor.colorAttachments[0]!
+            color.pixelFormat = pixelFormat
+            color.isBlendingEnabled = blending
+            color.sourceRGBBlendFactor = premultiplied ? .one : .sourceAlpha
+            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            color.sourceAlphaBlendFactor = .one
+            color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            do {
+                return try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch {
+                fatalError("Unable to build Metal pipeline: \(error)")
+            }
+        }
+
+        let texture = makePixelAtlas(device: device)
+        let rainUVs = PixelRainFont.Size.allCases.flatMap { size in
+            makePixelGlyphUVs(side: size.rawValue, band: size.atlasBand)
+        }
+        let clockUVs = makePixelGlyphUVs(side: PixelGlyphFont.cellSize) + rainUVs
+        let rainUVBuffer = rainUVs.withUnsafeBytes { bytes in
             device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)!
         }
-
-        let atlas = GlyphAtlas(texture: texture, uvs: uvs, uvBuffer: uvBuffer)
-        atlasCache[key] = atlas
-        return atlas
+        let result = RenderResources(
+            texture: texture, clockUVs: clockUVs, rainUVBuffer: rainUVBuffer,
+            rainPipeline: pipeline(vertex: "rain_vertex_main", fragment: "texture_fragment_main"),
+            clockGlyphPipeline: pipeline(vertex: "vertex_main", fragment: "pixel_clock_fragment"),
+            compositePipeline: pipeline(vertex: "vertex_main", fragment: "texture_fragment_main", premultiplied: true),
+            presentationPipeline: pipeline(vertex: "vertex_main", fragment: "texture_fragment_main", blending: false)
+        )
+        resources[key] = result
+        return result
     }
 
     private struct ClockLayout {
-        var origin: SIMD2<Float>
-        var size: SIMD2<Float>
-        var cellSize: Float
-        var cellAdvance: Float
+        let origin: SIMD2<Float>
+        let size: SIMD2<Float>
+        let cellAdvance: Float
+        let firstGlyphCenter: Float
+        let glyphAdvance: Float
+        let glyphSize: SIMD2<Float>
+        let glowSize: SIMD2<Float>?
+        let glyphUVOffset: Int
     }
 
     private struct Uniforms {
         var viewportSize: SIMD2<Float>
         var rainVisibleSlotsPerColumn: UInt32
         var padding: UInt32
-    }
-
-    private struct PseudoRandomGenerator {
-        private var state: UInt64
-
-        init(seed: UInt64) {
-            state = seed == 0 ? 0x9E3779B97F4A7C15 : seed
-        }
-
-        mutating func nextUInt64() -> UInt64 {
-            state &+= 0x9E3779B97F4A7C15
-            var value = state
-            value = (value ^ (value >> 30)) &* 0xBF58476D1CE4E5B9
-            value = (value ^ (value >> 27)) &* 0x94D049BB133111EB
-            return value ^ (value >> 31)
-        }
-
-        mutating func nextFloat() -> Float {
-            Float(Double(nextUInt64() >> 11) * (1.0 / 9_007_199_254_740_992.0))
-        }
-
-        mutating func nextFloat(in range: ClosedRange<Float>) -> Float {
-            range.lowerBound + nextFloat() * (range.upperBound - range.lowerBound)
-        }
-
-        mutating func nextInt(in range: ClosedRange<Int>) -> Int {
-            let count = UInt64(range.upperBound - range.lowerBound + 1)
-            return range.lowerBound + Int(nextUInt64() % count)
-        }
-
-        mutating func nextIndex(count: Int) -> Int {
-            guard count > 1 else {
-                return 0
-            }
-
-            return Int(nextUInt64() % UInt64(count))
-        }
-
-        mutating func chance(_ probability: Float) -> Bool {
-            nextFloat() < probability
-        }
-
-        mutating func skipCount(untilChance probability: Float) -> Int {
-            guard probability > 0 else {
-                return Int.max
-            }
-
-            guard probability < 1 else {
-                return 0
-            }
-
-            let sample = max(Float.leastNonzeroMagnitude, nextFloat())
-            return Int(floor(log(sample) / log1p(-probability)))
-        }
     }
 
     private static let shaderSource = """
@@ -262,22 +232,11 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         constant GlyphUV *glyphUVs [[buffer(3)]],
         constant float *headYs [[buffer(4)]]
     ) {
-        float2 corners[6] = {
-            float2(-0.5, -0.5),
-            float2(0.5, -0.5),
-            float2(-0.5, 0.5),
-            float2(0.5, -0.5),
-            float2(0.5, 0.5),
-            float2(-0.5, 0.5)
-        };
-
-        float2 texcoords[6] = {
+        float2 texcoords[4] = {
             float2(0.0, 0.0),
             float2(1.0, 0.0),
             float2(0.0, 1.0),
-            float2(1.0, 0.0),
-            float2(1.0, 1.0),
-            float2(0.0, 1.0)
+            float2(1.0, 1.0)
         };
 
         uint slotsPerColumn = max(1u, uniforms.rainVisibleSlotsPerColumn);
@@ -285,7 +244,6 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         uint slot = instanceID - columnIndex * slotsPerColumn;
         RainColumnStaticState column = columns[columnIndex];
 
-        float centerX = column.metrics0.x;
         float cellHeight = column.metrics0.y;
         float inverseCellHeight = column.metrics0.z;
         float length = column.metrics0.w;
@@ -298,15 +256,15 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         uint firstVisibleRow = uint(max(0.0, ceil((headY - length * cellHeight) * inverseCellHeight)));
         uint row = firstVisibleRow + slot;
         uint glyphRow = min(row, safeRowCount - 1u);
-        uint glyphIndex = glyphIndices[glyphOffset + glyphRow];
+        uint glyphIndex = column.glyphInfo.z + glyphIndices[glyphOffset + glyphRow];
         GlyphUV glyphUV = glyphUVs[glyphIndex];
 
         float y = float(row) * cellHeight;
         float ageInCells = (headY - y) * inverseCellHeight;
         bool visible = row < rowCount && ageInCells >= 0.0 && ageInCells <= length;
         float visibleMask = visible ? 1.0 : 0.0;
-        float2 position = float2(centerX, y + cellHeight * 0.5);
-        float2 pixel = position + corners[vertexID] * glyphSize * visibleMask;
+        float2 origin = float2(column.metrics0.x, y + column.metrics1.w);
+        float2 pixel = origin + texcoords[vertexID] * glyphSize * visibleMask;
         float2 clip = float2(
             pixel.x / uniforms.viewportSize.x * 2.0 - 1.0,
             1.0 - pixel.y / uniforms.viewportSize.y * 2.0
@@ -319,16 +277,6 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         return out;
     }
 
-    fragment float4 fragment_main(
-        VertexOut in [[stage_in]],
-        texture2d<float> atlas [[texture(0)]]
-    ) {
-        constexpr sampler glyphSampler(address::clamp_to_edge, filter::linear);
-        float4 glyph = atlas.sample(glyphSampler, in.uv);
-        float glyphAlpha = max(glyph.a, max(glyph.r, glyph.g));
-        return float4(in.color.rgb, in.color.a * glyphAlpha);
-    }
-
     fragment float4 texture_fragment_main(
         VertexOut in [[stage_in]],
         texture2d<float> sourceTexture [[texture(0)]]
@@ -336,110 +284,91 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         constexpr sampler textureSampler(address::clamp_to_edge, filter::nearest);
         return sourceTexture.sample(textureSampler, in.uv) * in.color;
     }
+
+    fragment float4 pixel_clock_fragment(VertexOut in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {
+        constexpr sampler nearest(address::clamp_to_edge, filter::nearest);
+        float2 atlasSize = float2(atlas.get_width(), atlas.get_height());
+        float2 footprint = fwidth(in.uv) * atlasSize;
+        if (all(footprint <= 1.001)) {
+            return atlas.sample(nearest, in.uv) * in.color;
+        }
+
+        // Cover every source dot when fitting all nine glyphs into a very small cluster.
+        constexpr float cellSize = \(PixelGlyphFont.cellSize).0;
+        float2 center = in.uv * atlasSize;
+        float2 cell = floor(center / cellSize) * cellSize;
+        float2 lo = max(cell, center - footprint * 0.5);
+        float2 hi = min(cell + cellSize, center + footprint * 0.5);
+        float coverage = 0.0;
+        for (int y = int(floor(lo.y)); y < int(ceil(hi.y)); ++y) {
+            for (int x = int(floor(lo.x)); x < int(ceil(hi.x)); ++x) {
+                float2 texel = float2(x, y);
+                float2 overlap = max(0.0, min(hi, texel + 1.0) - max(lo, texel));
+                coverage += atlas.read(uint2(x, y)).a * overlap.x * overlap.y;
+            }
+        }
+        return float4(in.color.rgb, in.color.a * coverage / (footprint.x * footprint.y));
+    }
+
     """
 
-    private static let clockPatterns: [Character: [String]] = [
-        "0": ["111", "101", "101", "101", "111"],
-        "1": ["010", "110", "010", "010", "111"],
-        "2": ["111", "001", "111", "100", "111"],
-        "3": ["111", "001", "111", "001", "111"],
-        "4": ["101", "101", "111", "001", "001"],
-        "5": ["111", "100", "111", "001", "111"],
-        "6": ["111", "100", "111", "101", "111"],
-        "7": ["111", "001", "010", "010", "010"],
-        "8": ["111", "101", "111", "101", "111"],
-        "9": ["111", "101", "111", "001", "111"],
-        ":": ["0", "1", "0", "1", "0"]
-    ]
+    private static let glyphSymbols = PixelGlyphFont.symbols
 
-    private static let glyphSymbols = Array(
-        "アイウエオカキクケコサシスセソタチツテトナニヌネノ" +
-        "ハヒフヘホマミムメモヤユヨラリルレロワヲン" +
-        "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ" +
-        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ@$%#*+=-"
-    ).map(String.init)
-
-    private let minFontSize: Float = 11
-    private let maxFontSize: Float = 18
-    private let minSpeed: Float = 100
-    private let maxSpeed: Float = 260
     private let minRainLength = 10
     private let maxRainLength = 32
-    private let columnSpacing: Float = 18
-    private let rainSpeedMultiplier: Float = 1
-    private let clockRows = 5
-    private let digitColumns = 3
-    private let colonColumns = 1
-    private let characterSpacing = 1
+    private var rainGeometry = RainGeometry(pointsToSceneScale: 1)
     private let clockWidthFraction: Float = 0.62
-    private let clockSideCount = 3
-    private let clockGlyphWidthScale: Float = 1.14
-    private let clockGlyphHeightScale: Float = 1.24
-    private let clockGlowScale: Float = 1.08
     private let clockSpacingScale: Float = 0.8
     private let rainGlyphMutationPeriod: TimeInterval = 0.5
     private let rainGlyphMutationChance: Float = 0.12
-    private let clockGlyphMinimumMutationInterval: TimeInterval = 2.0
-    private let clockGlyphMutationBatchInterval: TimeInterval = 0.25
-    private let clockGlyphMutationSpread: Float = 6.0
-    private let clockTextCheckSafetyMargin: TimeInterval = 0.05
-    private static let atlasCellSize = 64
-    private static let atlasColumns = 16
 
     private let device: MTLDevice
-    private let commandQueue: MTLCommandQueue
+    let commandQueue: MTLCommandQueue
     private let rainPipelineState: MTLRenderPipelineState
     private let pipelineState: MTLRenderPipelineState
     private let texturePipelineState: MTLRenderPipelineState
+    private let presentationPipeline: MTLRenderPipelineState
     private let atlasTexture: MTLTexture
-    private let glyphUVs: [GlyphUV]
-    private let glyphUVBuffer: MTLBuffer
-    private let rainInstanceBufferCount = 3
-    private var rainColumnStaticBuffers: [MTLBuffer?] = [nil, nil, nil]
-    private var rainColumnStaticBufferVersions = [UInt64](repeating: 0, count: 3)
-    private var rainHeadYBuffers: [MTLBuffer?] = [nil, nil, nil]
-    private var rainGlyphIndexBuffers: [MTLBuffer?] = [nil, nil, nil]
-    private var rainGlyphIndexBufferVersions = [UInt64](repeating: 0, count: 3)
+    private let clockUVs: [GlyphUV]
+    private let rainUVBuffer: MTLBuffer
+    private static let frameBufferCount = 3
+    private let frameSlots = (0..<frameBufferCount).map { _ in DispatchSemaphore(value: 1) }
+    private var rainColumnStaticBuffers = [MTLBuffer?](repeating: nil, count: frameBufferCount)
+    private var rainColumnStaticBufferVersions = [UInt64](repeating: 0, count: frameBufferCount)
+    private var rainHeadYBuffers = [MTLBuffer?](repeating: nil, count: frameBufferCount)
+    private var rainGlyphIndexBuffers = [MTLBuffer?](repeating: nil, count: frameBufferCount)
+    private var rainGlyphIndexBufferVersions = [UInt64](repeating: 0, count: frameBufferCount)
     private var rainInstanceCapacity = 1
+    private var rainVisibleSlotsPerColumn = 1
     private var rainGlyphRowsPerColumn = 1
     private var rainColumnStaticVersion: UInt64 = 1
     private var rainGlyphIndexVersion: UInt64 = 1
     private var rainGlyphIndices: [UInt32] = []
-    private var clockInstanceBuffer: MTLBuffer?
+    private var clockInstanceBuffers = [MTLBuffer?](repeating: nil, count: frameBufferCount)
     private var clockTexture: MTLTexture?
     private var clockTextureQuad: GlyphInstance?
-    private var clockTextureScale: Float = 0
-    private var random = PseudoRandomGenerator(seed: MetalRainRenderer.initialPseudoRandomSeed())
+    private var random = RainRandom()
     private var columns: [RainColumn] = []
     private var clockInstances: [GlyphInstance] = []
-    private var clockClusters: [ClockCluster] = []
     private var viewportSize = SIMD2<Float>(1, 1)
+    private var clockFittingSize = SIMD2<Float>(1, 1)
     private var frameIndex = 0
     private var lastFrameTime = CACurrentMediaTime()
-    private var cachedClockText = ""
-    private var cachedClockMinute = -1
-    private var clockTotalColumns = 0
     private var clockInstancesDirty = true
     private var clockInstanceCount = 0
     private var nextRainGlyphMutationTime: TimeInterval = 0
-    private var nextClockGlyphMutationTime: TimeInterval = .greatestFiniteMagnitude
-    private var nextClockGlyphMutationBatchTime: TimeInterval = 0
-    private var nextClockTextCheckTime: TimeInterval = 0
-    private var showsDigitalClock: Bool
+    private var clockMosaic: ClockMosaic?
+    private var clockRevision: UInt64?
     private var rainDensity: RainDensity
-
-    private var rainVisibleSlotsPerColumn: Int {
-        maxRainLength + 2
-    }
 
     init(
         device: MTLDevice,
         pixelFormat: MTLPixelFormat,
-        showsDigitalClock: Bool,
+        clockMosaic: ClockMosaic?,
         rainDensity: RainDensity
     ) {
         self.device = device
-        self.showsDigitalClock = showsDigitalClock
+        self.clockMosaic = clockMosaic
         self.rainDensity = rainDensity
 
         guard let commandQueue = device.makeCommandQueue() else {
@@ -448,78 +377,28 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
 
         self.commandQueue = commandQueue
 
-        do {
-            let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
-            let rainDescriptor = MTLRenderPipelineDescriptor()
-            rainDescriptor.vertexFunction = library.makeFunction(name: "rain_vertex_main")
-            rainDescriptor.fragmentFunction = library.makeFunction(name: "fragment_main")
-            rainDescriptor.colorAttachments[0].pixelFormat = pixelFormat
-            rainDescriptor.colorAttachments[0].isBlendingEnabled = true
-            rainDescriptor.colorAttachments[0].rgbBlendOperation = .add
-            rainDescriptor.colorAttachments[0].alphaBlendOperation = .add
-            rainDescriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            rainDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            rainDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            rainDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            rainPipelineState = try device.makeRenderPipelineState(descriptor: rainDescriptor)
-
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: "vertex_main")
-            descriptor.fragmentFunction = library.makeFunction(name: "fragment_main")
-            descriptor.colorAttachments[0].pixelFormat = pixelFormat
-            descriptor.colorAttachments[0].isBlendingEnabled = true
-            descriptor.colorAttachments[0].rgbBlendOperation = .add
-            descriptor.colorAttachments[0].alphaBlendOperation = .add
-            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
-
-            let textureDescriptor = MTLRenderPipelineDescriptor()
-            textureDescriptor.vertexFunction = library.makeFunction(name: "vertex_main")
-            textureDescriptor.fragmentFunction = library.makeFunction(name: "texture_fragment_main")
-            textureDescriptor.colorAttachments[0].pixelFormat = pixelFormat
-            textureDescriptor.colorAttachments[0].isBlendingEnabled = true
-            textureDescriptor.colorAttachments[0].rgbBlendOperation = .add
-            textureDescriptor.colorAttachments[0].alphaBlendOperation = .add
-            textureDescriptor.colorAttachments[0].sourceRGBBlendFactor = .one
-            textureDescriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            textureDescriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
-            textureDescriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            texturePipelineState = try device.makeRenderPipelineState(descriptor: textureDescriptor)
-        } catch {
-            fatalError("Unable to build Metal pipeline: \(error)")
-        }
-
-        let sharedAtlas = Self.sharedAtlas(device: device)
-        atlasTexture = sharedAtlas.texture
-        glyphUVs = sharedAtlas.uvs
-        glyphUVBuffer = sharedAtlas.uvBuffer
+        let resources = Self.sharedResources(device: device, pixelFormat: pixelFormat)
+        atlasTexture = resources.texture
+        clockUVs = resources.clockUVs
+        rainUVBuffer = resources.rainUVBuffer
+        rainPipelineState = resources.rainPipeline
+        pipelineState = resources.clockGlyphPipeline
+        texturePipelineState = resources.compositePipeline
+        presentationPipeline = resources.presentationPipeline
 
         super.init()
 
-        let now = CACurrentMediaTime()
-        nextRainGlyphMutationTime = now + rainGlyphMutationPeriod
-
-        if showsDigitalClock {
-            updateClockTextIfNeeded(force: true, now: now)
-        }
+        nextRainGlyphMutationTime = CACurrentMediaTime() + rainGlyphMutationPeriod
     }
 
     func resetFrameClock() {
         lastFrameTime = CACurrentMediaTime()
     }
 
-    func updateVisualSettings(showsDigitalClock: Bool, rainDensity: RainDensity) {
-        if self.showsDigitalClock != showsDigitalClock {
-            self.showsDigitalClock = showsDigitalClock
-
-            if showsDigitalClock {
-                updateClockTextIfNeeded(force: true, now: CACurrentMediaTime())
-            } else {
-                discardClockResources()
-            }
+    func updateVisualSettings(clockMosaic: ClockMosaic?, rainDensity: RainDensity) {
+        if self.clockMosaic !== clockMosaic {
+            self.clockMosaic = clockMosaic
+            discardClockResources()
         }
 
         if self.rainDensity != rainDensity {
@@ -528,60 +407,77 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    func resize(to size: CGSize) {
+    func resize(to size: CGSize, fittingClockTo clockSize: CGSize? = nil, pointsToSceneScale: Float = 1) {
         let newSize = SIMD2<Float>(max(1, Float(size.width)), max(1, Float(size.height)))
-        guard abs(newSize.x - viewportSize.x) > 0.5 || abs(newSize.y - viewportSize.y) > 0.5 else {
-            return
+        let fit = clockSize ?? size
+        let newFit = SIMD2<Float>(max(1, Float(fit.width)), max(1, Float(fit.height)))
+        let scale = pointsToSceneScale > 0 && pointsToSceneScale.isFinite ? pointsToSceneScale : 1
+        let rainChanged = viewportSize != newSize || rainGeometry.pointsToSceneScale != scale
+        guard rainChanged || newFit != clockFittingSize else { return }
+        if rainChanged {
+            viewportSize = newSize
+            rainGeometry = RainGeometry(pointsToSceneScale: scale)
+            rebuildColumns()
         }
+        clockFittingSize = newFit
 
-        viewportSize = newSize
-        rebuildColumns()
-
-        if showsDigitalClock {
+        if clockMosaic != nil {
             clockInstancesDirty = true
             clockTexture = nil
             clockTextureQuad = nil
-            clockTextureScale = 0
         }
+    }
+
+    func resize(for view: MTKView, drawableSize: CGSize) {
+        let scale = Float(drawableSize.height / max(1, view.bounds.height))
+        resize(to: drawableSize, pointsToSceneScale: scale)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        resize(to: view.bounds.size)
+        resize(for: view, drawableSize: size)
     }
 
     func draw(in view: MTKView) {
-        resize(to: view.bounds.size)
+        resize(for: view, drawableSize: view.drawableSize)
+        submitScene(now: CACurrentMediaTime(), on: view) { view.currentRenderPassDescriptor }
+    }
 
-        guard let drawable = view.currentDrawable,
-              let descriptor = view.currentRenderPassDescriptor,
-              viewportSize.x > 0,
-              viewportSize.y > 0 else {
-            return
+    /// Direct and shared outputs use the same simulation, render passes and upload slots.
+    @MainActor @discardableResult
+    func submitScene(now: TimeInterval, on view: MTKView? = nil,
+                     renderPass: () -> MTLRenderPassDescriptor?) -> Bool {
+        let bufferIndex = frameIndex
+        let slot = frameSlots[bufferIndex]
+        guard slot.wait(timeout: .now()) == .success else { return false }
+        var submitted = false
+        defer { if !submitted { slot.signal() } }
+
+        // Acquire the drawable only after a reusable upload slot is available.
+        guard let descriptor = renderPass() else { return false }
+        let drawable = view?.currentDrawable
+        guard view == nil || drawable != nil, let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
+        let advancesFrame = now > lastFrameTime
+        if advancesFrame {
+            let delta = Float(min(0.1, now - lastFrameTime))
+            lastFrameTime = now
+            updateState(delta: delta, now: now)
         }
 
-        let now = CACurrentMediaTime()
-        let delta = Float(min(0.1, max(0, now - lastFrameTime)))
-        lastFrameTime = now
-
-        updateState(delta: delta, now: now)
-
-        let rainBufferIndex = frameIndex % rainInstanceBufferCount
-        let rainColumnStaticBuffer = prepareRainColumnStaticBuffer(at: rainBufferIndex)
-        let rainHeadYBuffer = prepareRainHeadYBuffer(at: rainBufferIndex)
-        let rainGlyphIndexBuffer = prepareRainGlyphIndexBuffer(at: rainBufferIndex)
+        let rainColumnStaticBuffer = prepareRainColumnStaticBuffer(at: bufferIndex)
+        let rainHeadYBuffer = prepareRainHeadYBuffer(at: bufferIndex)
+        let rainGlyphIndexBuffer = prepareRainGlyphIndexBuffer(at: bufferIndex)
         let rainInstanceCount = columns.isEmpty ? 0 : rainInstanceCapacity
 
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
-            return
-        }
-
-        if showsDigitalClock {
-            let backingScale = max(1, Float(view.window?.backingScaleFactor ?? view.layer?.contentsScale ?? 1))
-            renderClockTextureIfNeeded(commandBuffer: commandBuffer, backingScale: backingScale)
+        if let clockMosaic, advancesFrame || clockInstancesDirty {
+            renderClockTextureIfNeeded(
+                commandBuffer: commandBuffer, bufferIndex: bufferIndex,
+                mosaic: clockMosaic.snapshot(at: now)
+            )
         }
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
-            return
+            clockInstancesDirty = true
+            return false
         }
 
         var uniforms = Uniforms(
@@ -596,12 +492,12 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
             encoder.setRenderPipelineState(rainPipelineState)
             encoder.setVertexBuffer(rainColumnStaticBuffer, offset: 0, index: 0)
             encoder.setVertexBuffer(rainGlyphIndexBuffer, offset: 0, index: 2)
-            encoder.setVertexBuffer(glyphUVBuffer, offset: 0, index: 3)
+            encoder.setVertexBuffer(rainUVBuffer, offset: 0, index: 3)
             encoder.setVertexBuffer(rainHeadYBuffer, offset: 0, index: 4)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: rainInstanceCount)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: rainInstanceCount)
         }
 
-        if showsDigitalClock, let clockTexture, var clockTextureQuad {
+        if let clockTexture, var clockTextureQuad {
             encoder.setRenderPipelineState(texturePipelineState)
             encoder.setVertexBytes(&clockTextureQuad, length: MemoryLayout<GlyphInstance>.stride, index: 0)
             encoder.setFragmentTexture(clockTexture, index: 0)
@@ -610,15 +506,47 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
 
         encoder.endEncoding()
 
-        commandBuffer.present(drawable)
+        commandBuffer.addCompletedHandler { _ in slot.signal() }
+        if let capture = PerformanceCapture.active {
+            let kind: PerformanceCapture.Work = drawable == nil ? .shared : .direct
+            capture.observe(commandBuffer, as: kind,
+                            source: kind == .shared ? descriptor.colorAttachments[0].texture : nil)
+            if let drawable, let view { capture.observe(drawable, on: view) }
+        }
+        if let drawable { commandBuffer.present(drawable) }
+        frameIndex = (frameIndex + 1) % Self.frameBufferCount
+        submitted = true
         commandBuffer.commit()
+        return true
+    }
+
+    /// Draw an opaque crop when the destination can't be reached by a blit.
+    func encodePresentation(of texture: MTLTexture, crop: CGRect, to target: MTLTexture,
+                            in command: MTLCommandBuffer) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .dontCare
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let output = SIMD2<Float>(Float(target.width), Float(target.height))
+        let source = SIMD2<Float>(Float(texture.width), Float(texture.height))
+        var quad = GlyphInstance(position: output / 2, size: output,
+                                 uvOrigin: SIMD2<Float>(Float(crop.minX), Float(crop.minY)) / source,
+                                 uvSize: SIMD2<Float>(Float(crop.width), Float(crop.height)) / source,
+                                 color: SIMD4<Float>(repeating: 1))
+        var uniforms = Uniforms(viewportSize: output, rainVisibleSlotsPerColumn: 1, padding: 0)
+        encoder.setRenderPipelineState(presentationPipeline)
+        encoder.setVertexBytes(&quad, length: MemoryLayout<GlyphInstance>.stride, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
+        encoder.endEncoding()
+        return true
     }
 
     private func updateState(delta: Float, now: TimeInterval) {
-        frameIndex &+= 1
-
         for index in columns.indices {
-            columns[index].headY += columns[index].speed * rainSpeedMultiplier * delta
+            columns[index].headY += columns[index].speed * delta
 
             let tailY = columns[index].headY - columns[index].tailDistance
             if tailY > viewportSize.y + columns[index].cellHeight {
@@ -630,23 +558,13 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
             mutateRainGlyphs()
             nextRainGlyphMutationTime = now + rainGlyphMutationPeriod
         }
-
-        if showsDigitalClock {
-            if now >= nextClockGlyphMutationTime && now >= nextClockGlyphMutationBatchTime {
-                mutateClockGlyphs(now: now)
-                nextClockGlyphMutationBatchTime = now + clockGlyphMutationBatchInterval
-            }
-
-            if now >= nextClockTextCheckTime {
-                updateClockTextIfNeeded(now: now)
-            }
-        }
     }
 
     private func rebuildColumns() {
         guard viewportSize.x > 0, viewportSize.y > 0 else {
             columns = []
             rainInstanceCapacity = 1
+            rainVisibleSlotsPerColumn = 1
             rainGlyphRowsPerColumn = 1
             rainGlyphIndices = []
             markRainColumnStaticDirty()
@@ -654,16 +572,19 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
             return
         }
 
-        let mediumCount = max(1, Int(viewportSize.x / columnSpacing))
+        let spacing = rainGeometry.columnSpacing
+        let mediumCount = max(1, Int(viewportSize.x / spacing))
         let count = max(1, Int((Float(mediumCount) * rainDensity.columnMultiplier).rounded()))
-        let effectiveColumnSpacing = columnSpacing / rainDensity.columnMultiplier
-        rainGlyphRowsPerColumn = max(1, Int(ceil(viewportSize.y / (minFontSize + 4))) + 2)
+        let effectiveColumnSpacing = spacing / rainDensity.columnMultiplier
+        rainGlyphRowsPerColumn = max(1, Int(ceil(viewportSize.y / rainGeometry.minimumCellHeight)) + 2)
+        rainVisibleSlotsPerColumn = min(rainGlyphRowsPerColumn, rainGeometry.visibleSlots(maxReferenceTailLength: maxRainLength))
         rainGlyphIndices = (0..<(count * rainGlyphRowsPerColumn)).map { _ in
             UInt32(randomGlyphIndex())
         }
         columns = (0..<count).map { index in
-            makeColumn(
-                centerX: (Float(index) + 0.5) * effectiveColumnSpacing,
+            let centerX = (Float(index) + 0.5) * effectiveColumnSpacing
+            return makeColumn(
+                centerX: centerX,
                 headY: random.nextFloat(in: 0...viewportSize.y),
                 glyphOffset: index * rainGlyphRowsPerColumn
             )
@@ -674,44 +595,30 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
     }
 
     private func makeColumn(centerX: Float, headY: Float, glyphOffset: Int) -> RainColumn {
-        let speed = random.nextFloat(in: minSpeed...maxSpeed)
-        let fontSize = fontSize(for: speed)
-        let cellHeight = fontSize + 4
-        let length = random.nextInt(in: minRainLength...maxRainLength)
-        let rowCount = min(rainGlyphRowsPerColumn, max(1, Int(ceil(viewportSize.y / cellHeight)) + 2))
-        let derived = rainColumnDerivedValues(fontSize: fontSize, cellHeight: cellHeight, length: length)
+        let speed = random.nextFloat(in: RainGeometry.speedRange)
+        let tailLength = random.nextInt(in: minRainLength...maxRainLength)
+        let style = rainGeometry.column(speed: speed, referenceTailLength: tailLength)
+        let rowCount = min(rainGlyphRowsPerColumn, max(1, Int(ceil(viewportSize.y / style.cellHeight)) + 2))
         return RainColumn(
             centerX: centerX,
             headY: headY,
-            speed: speed,
-            length: length,
-            fontSize: fontSize,
-            cellHeight: cellHeight,
-            inverseCellHeight: derived.inverseCellHeight,
-            tailDistance: derived.tailDistance,
-            glyphSize: derived.glyphSize,
-            depthBrightness: derived.depthBrightness,
+            speed: style.speed,
+            lengthInCells: style.tailDistance / style.cellHeight,
+            cellHeight: style.cellHeight,
+            inverseCellHeight: 1 / style.cellHeight,
+            tailDistance: style.tailDistance,
+            glyphSize: style.glyphSize,
+            glyphUVOffset: style.glyphUVOffset,
+            depthBrightness: style.depthBrightness,
             rowCount: rowCount,
             glyphOffset: glyphOffset
         )
     }
 
     private func recycleColumn(at index: Int) {
-        columns[index].headY = random.nextFloat(in: -220...0)
-        columns[index].speed = random.nextFloat(in: minSpeed...maxSpeed)
-        columns[index].fontSize = fontSize(for: columns[index].speed)
-        columns[index].cellHeight = columns[index].fontSize + 4
-        columns[index].length = random.nextInt(in: minRainLength...maxRainLength)
-        let derived = rainColumnDerivedValues(
-            fontSize: columns[index].fontSize,
-            cellHeight: columns[index].cellHeight,
-            length: columns[index].length
-        )
-        columns[index].inverseCellHeight = derived.inverseCellHeight
-        columns[index].tailDistance = derived.tailDistance
-        columns[index].glyphSize = derived.glyphSize
-        columns[index].depthBrightness = derived.depthBrightness
-        columns[index].rowCount = min(rainGlyphRowsPerColumn, max(1, Int(ceil(viewportSize.y / columns[index].cellHeight)) + 2))
+        let previous = columns[index]
+        let headY = random.nextFloat(in: -220...0) * rainGeometry.pointsToSceneScale
+        columns[index] = makeColumn(centerX: previous.centerX, headY: headY, glyphOffset: previous.glyphOffset)
         markRainColumnStaticDirty()
     }
 
@@ -747,46 +654,14 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func mutateClockGlyphs(now: TimeInterval) {
-        var nextMutationTime = TimeInterval.greatestFiniteMagnitude
-        var mutated = false
-
-        for clusterIndex in clockClusters.indices where clockClusters[clusterIndex].isLit {
-            for glyphIndex in clockClusters[clusterIndex].glyphs.indices {
-                if clockClusters[clusterIndex].glyphs[glyphIndex].nextMutationTime <= now {
-                    clockClusters[clusterIndex].glyphs[glyphIndex] = randomClockGlyph(now: now)
-                    mutated = true
-                }
-
-                nextMutationTime = min(
-                    nextMutationTime,
-                    clockClusters[clusterIndex].glyphs[glyphIndex].nextMutationTime
-                )
-            }
-        }
-
-        nextClockGlyphMutationTime = nextMutationTime.isFinite ? nextMutationTime : now + clockGlyphMinimumMutationInterval
-
-        if mutated {
-            clockInstancesDirty = true
-        }
-    }
-
     private func discardClockResources() {
-        clockInstanceBuffer = nil
+        clockInstanceBuffers = [MTLBuffer?](repeating: nil, count: Self.frameBufferCount)
         clockTexture = nil
         clockTextureQuad = nil
-        clockTextureScale = 0
         clockInstances.removeAll(keepingCapacity: false)
-        clockClusters.removeAll(keepingCapacity: false)
-        cachedClockText = ""
-        cachedClockMinute = -1
-        clockTotalColumns = 0
-        clockInstancesDirty = false
+        clockRevision = nil
+        clockInstancesDirty = true
         clockInstanceCount = 0
-        nextClockGlyphMutationTime = .greatestFiniteMagnitude
-        nextClockGlyphMutationBatchTime = .greatestFiniteMagnitude
-        nextClockTextCheckTime = .greatestFiniteMagnitude
     }
 
     private func prepareRainColumnStaticBuffer(at bufferIndex: Int) -> MTLBuffer? {
@@ -814,23 +689,25 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
 
         for index in columns.indices {
             let column = columns[index]
+            let left = column.centerX - column.glyphSize.x / 2
+            let topInset = (column.cellHeight - column.glyphSize.y) / 2
             pointer[index] = RainColumnStaticState(
                 metrics0: SIMD4<Float>(
-                    column.centerX,
+                    floor(left),
                     column.cellHeight,
                     column.inverseCellHeight,
-                    Float(column.length)
+                    column.lengthInCells
                 ),
                 metrics1: SIMD4<Float>(
                     column.glyphSize.x,
                     column.glyphSize.y,
                     column.depthBrightness,
-                    0
+                    floor(topInset)
                 ),
                 glyphInfo: SIMD4<UInt32>(
                     UInt32(column.rowCount),
                     UInt32(column.glyphOffset),
-                    0,
+                    column.glyphUVOffset,
                     0
                 )
             )
@@ -892,33 +769,29 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         return buffer
     }
 
-    private func makeClockLayout(origin: SIMD2<Float>? = nil) -> ClockLayout? {
-        guard clockTotalColumns > 0, !clockClusters.isEmpty else {
-            return nil
-        }
-
-        let targetWidth = viewportSize.x * clockWidthFraction
-        let cellSize = targetWidth / Float(clockTotalColumns)
-        let cellAdvance = cellSize * clockSpacingScale
-        let size = SIMD2<Float>(
-            Float(max(0, clockTotalColumns - 1)) * cellAdvance + cellSize,
-            Float(max(0, clockRows - 1)) * cellAdvance + cellSize
-        )
-        let screenOrigin = SIMD2<Float>(
-            (viewportSize.x - size.x) / 2,
-            (viewportSize.y - size.y) / 2
-        )
-
+    private func makeClockLayout() -> ClockLayout? {
+        let targetWidth = clockFittingSize.x * clockWidthFraction
+        guard let grid = PixelClockGrid(
+            viewport: clockFittingSize, columns: ClockMosaic.columns, rows: ClockMosaic.rows,
+            targetWidth: targetWidth * clockSpacingScale
+        ) else { return nil }
+        let size = SIMD2<Float>(Float(ClockMosaic.columns * grid.cellAdvance), Float(ClockMosaic.rows * grid.cellAdvance))
+        let offset = (viewportSize - size) / 2
+        let glyphSize = Float(grid.glyphSize)
+        let inset = Float((grid.glyphAdvance - grid.glyphSize) / 2)
         return ClockLayout(
-            origin: origin ?? screenOrigin,
-            size: size,
-            cellSize: cellSize,
-            cellAdvance: cellAdvance
+            origin: SIMD2<Float>(floor(offset.x), floor(offset.y)), size: size,
+            cellAdvance: Float(grid.cellAdvance), firstGlyphCenter: inset + glyphSize / 2,
+            glyphAdvance: Float(grid.glyphAdvance), glyphSize: SIMD2<Float>(repeating: glyphSize),
+            glowSize: grid.compactGlyph == nil ? SIMD2<Float>(repeating: glyphSize + 2) : nil,
+            glyphUVOffset: grid.compactGlyph.map { Self.glyphSymbols.count + Int($0.uvOffset) } ?? 0
         )
     }
 
-    private func renderClockTextureIfNeeded(commandBuffer: MTLCommandBuffer, backingScale: Float) {
-        if abs(clockTextureScale - backingScale) > 0.01 {
+    private func renderClockTextureIfNeeded(
+        commandBuffer: MTLCommandBuffer, bufferIndex: Int, mosaic: ClockMosaic.Snapshot
+    ) {
+        if clockRevision != mosaic.revision {
             clockInstancesDirty = true
         }
 
@@ -926,9 +799,9 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        clockRevision = mosaic.revision
         guard let screenLayout = makeClockLayout(),
-              let localLayout = makeClockLayout(origin: .zero),
-              let clockTexture = ensureClockTexture(size: screenLayout.size, backingScale: backingScale) else {
+              let clockTexture = ensureClockTexture(size: screenLayout.size) else {
             self.clockTexture = nil
             clockTextureQuad = nil
             clockInstanceCount = 0
@@ -937,12 +810,12 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         }
 
         clockInstances.removeAll(keepingCapacity: true)
-        clockInstances.reserveCapacity(estimateClockInstanceCapacity())
-        buildClockInstances(into: &clockInstances, layout: localLayout)
+        clockInstances.reserveCapacity(estimateClockInstanceCapacity(layout: screenLayout, mosaic: mosaic))
+        buildClockInstances(into: &clockInstances, layout: screenLayout, mosaic: mosaic)
         clockInstanceCount = clockInstances.count
 
         guard clockInstanceCount > 0,
-              let clockInstanceBuffer = uploadInstances(clockInstances, using: &clockInstanceBuffer) else {
+              let clockInstanceBuffer = uploadInstances(clockInstances, using: &clockInstanceBuffers[bufferIndex]) else {
             clockTextureQuad = nil
             clockInstancesDirty = false
             return
@@ -981,14 +854,13 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         clockInstancesDirty = false
     }
 
-    private func ensureClockTexture(size: SIMD2<Float>, backingScale: Float) -> MTLTexture? {
-        let width = max(1, Int(ceil(size.x * backingScale)))
-        let height = max(1, Int(ceil(size.y * backingScale)))
+    private func ensureClockTexture(size: SIMD2<Float>) -> MTLTexture? {
+        let width = max(1, Int(ceil(size.x)))
+        let height = max(1, Int(ceil(size.y)))
 
         if let clockTexture,
            clockTexture.width == width,
-           clockTexture.height == height,
-           abs(clockTextureScale - backingScale) <= 0.01 {
+           clockTexture.height == height {
             return clockTexture
         }
 
@@ -1001,98 +873,46 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         descriptor.storageMode = .private
         descriptor.usage = [.renderTarget, .shaderRead]
 
-        clockTextureScale = backingScale
         clockTexture = device.makeTexture(descriptor: descriptor)
         return clockTexture
     }
 
-    private func buildClockInstances(into instances: inout [GlyphInstance], layout: ClockLayout) {
-        for row in 0..<clockRows {
-            for column in 0..<clockTotalColumns {
-                let clusterIndex = row * clockTotalColumns + column
-                guard clusterIndex < clockClusters.count, clockClusters[clusterIndex].isLit else {
-                    continue
-                }
-
-                let cellOrigin = SIMD2<Float>(
-                    layout.origin.x + Float(column) * layout.cellAdvance,
-                    layout.origin.y + Float(row) * layout.cellAdvance
-                )
-                buildClockStroke(
-                    cellOrigin: cellOrigin,
-                    cellSize: layout.cellSize,
-                    glyphs: clockClusters[clusterIndex].glyphs,
-                    into: &instances
-                )
-            }
-        }
-    }
-
-    private func buildClockStroke(
-        cellOrigin: SIMD2<Float>,
-        cellSize: Float,
-        glyphs: [ClockGlyph],
-        into instances: inout [GlyphInstance]
+    private func buildClockInstances(
+        into instances: inout [GlyphInstance], layout: ClockLayout, mosaic: ClockMosaic.Snapshot
     ) {
-        let glyphStep = clockGlyphStep(for: cellSize)
-        let glyphCenterStep = glyphStep * clockSpacingScale
-        let clusterSize = glyphStep + glyphCenterStep * Float(max(0, clockSideCount - 1))
-        let start = SIMD2<Float>(
-            cellOrigin.x + cellSize / 2 - clusterSize / 2,
-            cellOrigin.y + cellSize / 2 - clusterSize / 2
-        )
+        for row in 0..<ClockMosaic.rows {
+            for column in 0..<ClockMosaic.columns {
+                let clusterIndex = row * ClockMosaic.columns + column
+                let glyphs = mosaic.cells[clusterIndex]
+                guard !glyphs.isEmpty else { continue }
 
-        for row in 0..<clockSideCount {
-            for column in 0..<clockSideCount {
-                let glyphIndex = row * clockSideCount + column
-                guard glyphIndex < glyphs.count else {
-                    continue
+                // The clock is rendered into its own texture with a local origin of zero.
+                let cellOrigin = SIMD2<Float>(Float(column), Float(row)) * layout.cellAdvance
+                for glyphRow in 0..<ClockMosaic.glyphsPerSide {
+                    for glyphColumn in 0..<ClockMosaic.glyphsPerSide {
+                        let glyph = glyphs[glyphRow * ClockMosaic.glyphsPerSide + glyphColumn]
+                        let uv = clockUVs[layout.glyphUVOffset + glyph.glyphIndex]
+                        let offset = SIMD2<Float>(Float(glyphColumn), Float(glyphRow)) * layout.glyphAdvance
+                        let center = cellOrigin + offset + layout.firstGlyphCenter
+                        if let glowSize = layout.glowSize {
+                            appendGlyph(uv, position: center, size: glowSize,
+                                        color: SIMD4<Float>(0.16, 0.76, 0.24, 0.076), into: &instances)
+                        }
+                        appendGlyph(uv, position: center, size: layout.glyphSize,
+                                    color: clockColor(for: glyph.whiteness), into: &instances)
+                    }
                 }
-
-                let glyph = glyphs[glyphIndex]
-                let foregroundSize = SIMD2<Float>(
-                    glyphStep * clockGlyphWidthScale,
-                    glyphStep * clockGlyphHeightScale
-                )
-                let glowSize = SIMD2<Float>(
-                    foregroundSize.x * clockGlowScale,
-                    foregroundSize.y * clockGlowScale
-                )
-                let position = SIMD2<Float>(
-                    start.x + Float(column) * glyphCenterStep + glyphStep / 2,
-                    start.y + Float(row) * glyphCenterStep + glyphStep / 2
-                )
-                let glowColor = SIMD4<Float>(0.16, 0.76, 0.24, 0.076)
-                let foregroundColor = clockColor(for: glyph.whiteness)
-
-                appendGlyph(
-                    glyph.glyphIndex,
-                    position: position,
-                    size: glowSize,
-                    color: glowColor,
-                    into: &instances
-                )
-                appendGlyph(
-                    glyph.glyphIndex,
-                    position: position,
-                    size: foregroundSize,
-                    color: foregroundColor,
-                    into: &instances
-                )
             }
         }
     }
 
     private func appendGlyph(
-        _ glyphIndex: Int,
+        _ uv: GlyphUV,
         position: SIMD2<Float>,
         size: SIMD2<Float>,
         color: SIMD4<Float>,
         into instances: inout [GlyphInstance]
     ) {
-        let index = max(0, min(Self.glyphSymbols.count - 1, glyphIndex))
-        let uv = glyphUVs[index]
-
         instances.append(
             GlyphInstance(
                 position: position,
@@ -1126,11 +946,10 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         return buffer
     }
 
-    private func estimateClockInstanceCapacity() -> Int {
-        let litClusters = clockClusters.reduce(0) { total, cluster in
-            total + (cluster.isLit ? 1 : 0)
-        }
-        return max(1, litClusters * clockSideCount * clockSideCount * 2)
+    private func estimateClockInstanceCapacity(layout: ClockLayout, mosaic: ClockMosaic.Snapshot) -> Int {
+        let litClusters = mosaic.cells.reduce(0) { $0 + ($1.isEmpty ? 0 : 1) }
+        let side = ClockMosaic.glyphsPerSide
+        return litClusters * side * side * (layout.glowSize == nil ? 1 : 2)
     }
 
     private func clockColor(for whiteness: Float) -> SIMD4<Float> {
@@ -1143,40 +962,6 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
         )
     }
 
-    private func clockGlyphStep(for cellSize: Float) -> Float {
-        max(1, cellSize / Float(clockSideCount))
-    }
-
-    private func fontSize(for speed: Float) -> Float {
-        let progress = (speed - minSpeed) / (maxSpeed - minSpeed)
-        return round(minFontSize + progress * (maxFontSize - minFontSize))
-    }
-
-    private func rainColumnDerivedValues(
-        fontSize: Float,
-        cellHeight: Float,
-        length: Int
-    ) -> (
-        inverseCellHeight: Float,
-        tailDistance: Float,
-        glyphSize: SIMD2<Float>,
-        depthBrightness: Float
-    ) {
-        let sizeProgress = (fontSize - minFontSize) / (maxFontSize - minFontSize)
-        let depthBrightness = 0.42 + 0.58 * max(0, min(1, sizeProgress))
-        let glyphSize = SIMD2<Float>(
-            min(columnSpacing * 0.88, fontSize * 1.05),
-            fontSize * 1.18
-        )
-
-        return (
-            inverseCellHeight: 1 / cellHeight,
-            tailDistance: Float(length) * cellHeight,
-            glyphSize: glyphSize,
-            depthBrightness: depthBrightness
-        )
-    }
-
     private func randomGlyphIndex() -> Int {
         random.nextIndex(count: Self.glyphSymbols.count)
     }
@@ -1186,7 +971,7 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
 
         if rainColumnStaticVersion == 0 {
             rainColumnStaticVersion = 1
-            rainColumnStaticBufferVersions = [UInt64](repeating: 0, count: rainInstanceBufferCount)
+            rainColumnStaticBufferVersions = [UInt64](repeating: 0, count: Self.frameBufferCount)
         }
     }
 
@@ -1195,262 +980,35 @@ final class MetalRainRenderer: NSObject, MTKViewDelegate {
 
         if rainGlyphIndexVersion == 0 {
             rainGlyphIndexVersion = 1
-            rainGlyphIndexBufferVersions = [UInt64](repeating: 0, count: rainInstanceBufferCount)
+            rainGlyphIndexBufferVersions = [UInt64](repeating: 0, count: Self.frameBufferCount)
         }
     }
 
-    private func randomClockGlyph(now: TimeInterval) -> ClockGlyph {
-        ClockGlyph(
-            glyphIndex: randomGlyphIndex(),
-            whiteness: random.nextFloat(),
-            nextMutationTime: now + clockGlyphMinimumMutationInterval + TimeInterval(random.nextFloat(in: 0...clockGlyphMutationSpread))
-        )
-    }
-
-    private func randomClockClusterGlyphs(now: TimeInterval) -> [ClockGlyph] {
-        let count = clockSideCount * clockSideCount
-        return (0..<count).map { _ in randomClockGlyph(now: now) }
-    }
-
-    private func updateClockTextIfNeeded(force: Bool = false, now: TimeInterval) {
-        let components = Calendar.current.dateComponents([.hour, .minute], from: Date())
-        let hour = components.hour ?? 0
-        let minute = components.minute ?? 0
-        let minuteKey = hour * 60 + minute
-
-        guard force || minuteKey != cachedClockMinute else {
-            scheduleNextClockTextCheck(now: now)
-            return
-        }
-
-        let previousText = cachedClockText
-        cachedClockMinute = minuteKey
-        cachedClockText = String(format: "%02d:%02d", hour, minute)
-        applyClockText(
-            cachedClockText,
-            resetAll: force || previousText.isEmpty,
-            now: now
-        )
-        scheduleNextClockTextCheck(now: now)
-    }
-
-    private func applyClockText(_ text: String, resetAll: Bool, now: TimeInterval) {
-        let totalColumns = clockColumnCount(for: text)
-        guard totalColumns > 0 else {
-            clockTotalColumns = 0
-            clockClusters = []
-            clockInstancesDirty = true
-            nextClockGlyphMutationTime = now + clockGlyphMinimumMutationInterval
-            nextClockGlyphMutationBatchTime = now
-            return
-        }
-
-        let requiredCount = totalColumns * clockRows
-        let litCells = clockLitCells(for: text, totalColumns: totalColumns)
-        let shouldRebuild = resetAll || clockTotalColumns != totalColumns || clockClusters.count != requiredCount
-
-        if shouldRebuild {
-            clockTotalColumns = totalColumns
-            clockClusters = (0..<requiredCount).map { _ in
-                ClockCluster(isLit: false, glyphs: randomClockClusterGlyphs(now: now))
-            }
-        }
-
-        for index in 0..<requiredCount {
-            let shouldBeLit = index < litCells.count && litCells[index]
-            guard clockClusters[index].isLit != shouldBeLit else {
-                continue
-            }
-
-            clockClusters[index].isLit = shouldBeLit
-
-            if shouldBeLit {
-                clockClusters[index].glyphs = randomClockClusterGlyphs(now: now)
-            }
-        }
-
-        rescheduleNextClockGlyphMutationTime(now: now)
-        nextClockGlyphMutationBatchTime = min(nextClockGlyphMutationBatchTime, now)
-        clockInstancesDirty = true
-    }
-
-    private func clockLitCells(for text: String, totalColumns: Int) -> [Bool] {
-        var litCells = Array(repeating: false, count: totalColumns * clockRows)
-        var columnOffset = 0
-
-        for character in text {
-            let pattern = Self.clockPatterns[character] ?? []
-
-            for row in 0..<clockRows where row < pattern.count {
-                for (column, value) in pattern[row].enumerated() where value == "1" {
-                    let gridColumn = columnOffset + column
-                    guard gridColumn < totalColumns else {
-                        continue
-                    }
-
-                    litCells[row * totalColumns + gridColumn] = true
-                }
-            }
-
-            columnOffset += (character == ":" ? colonColumns : digitColumns) + characterSpacing
-        }
-
-        return litCells
-    }
-
-    private func rescheduleNextClockGlyphMutationTime(now: TimeInterval) {
-        var nextMutationTime = TimeInterval.greatestFiniteMagnitude
-
-        for cluster in clockClusters where cluster.isLit {
-            for glyph in cluster.glyphs {
-                nextMutationTime = min(nextMutationTime, glyph.nextMutationTime)
-            }
-        }
-
-        nextClockGlyphMutationTime = nextMutationTime.isFinite ? nextMutationTime : now + clockGlyphMinimumMutationInterval
-    }
-
-    private func scheduleNextClockTextCheck(now: TimeInterval) {
-        nextClockTextCheckTime = now + secondsUntilNextMinute()
-    }
-
-    private func secondsUntilNextMinute() -> TimeInterval {
-        let timestamp = Date().timeIntervalSince1970
-        let elapsed = timestamp.truncatingRemainder(dividingBy: 60)
-        return max(0.2, 60 - elapsed + clockTextCheckSafetyMargin)
-    }
-
-    private func clockColumnCount(for text: String) -> Int {
-        let contentColumns = text.reduce(0) { total, character in
-            total + (character == ":" ? colonColumns : digitColumns)
-        }
-        return contentColumns + max(0, text.count - 1) * characterSpacing
-    }
-
-    private static func makeGlyphUVs(symbolCount: Int, cellSize: Int, columns: Int) -> [GlyphUV] {
-        let rows = Int(ceil(Float(symbolCount) / Float(columns)))
-        let atlasWidth = Float(columns * cellSize)
-        let atlasHeight = Float(max(1, rows * cellSize))
-        let inset: Float = 1.5
-
-        return (0..<symbolCount).map { index in
-            let column = index % columns
-            let row = index / columns
-            let textureRow = rows - 1 - row
-            let origin = SIMD2<Float>(
-                (Float(column * cellSize) + inset) / atlasWidth,
-                (Float(textureRow * cellSize) + inset) / atlasHeight
-            )
-            let size = SIMD2<Float>(
-                (Float(cellSize) - inset * 2) / atlasWidth,
-                (Float(cellSize) - inset * 2) / atlasHeight
-            )
-
-            return GlyphUV(origin: origin, size: size)
+    static func makePixelGlyphUVs(side: Int, band: Int = 0) -> [GlyphUV] {
+        let atlasSize = SIMD2<Float>(Float(PixelGlyphFont.width), Float(PixelRainFont.atlasHeight))
+        let cell = PixelGlyphFont.cellSize
+        return glyphSymbols.indices.map { index in
+            let x = index % PixelGlyphFont.columns * cell
+            let y = band * PixelGlyphFont.height + index / PixelGlyphFont.columns * cell
+            return GlyphUV(origin: SIMD2(Float(x), Float(y)) / atlasSize,
+                           size: SIMD2(repeating: Float(side)) / atlasSize)
         }
     }
 
-    private static func makeGlyphAtlas(
-        device: MTLDevice,
-        symbols: [String],
-        cellSize: Int,
-        columns: Int
-    ) -> MTLTexture {
-        let rows = Int(ceil(Float(symbols.count) / Float(columns)))
-        let width = columns * cellSize
-        let height = max(1, rows * cellSize)
-
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: width,
-            pixelsHigh: height,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ), let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
-            fatalError("Unable to create glyph atlas bitmap")
-        }
-
-        bitmap.size = NSSize(width: width, height: height)
-
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        context.cgContext.clear(CGRect(x: 0, y: 0, width: width, height: height))
-
-        let font = NSFont.monospacedSystemFont(ofSize: CGFloat(cellSize) * 0.62, weight: .bold)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor.white
-        ]
-
-        for (index, symbol) in symbols.enumerated() {
-            let glyph = NSString(string: symbol)
-            let column = index % columns
-            let row = index / columns
-            let rect = NSRect(
-                x: CGFloat(column * cellSize),
-                y: CGFloat(row * cellSize),
-                width: CGFloat(cellSize),
-                height: CGFloat(cellSize)
-            )
-            let size = glyph.size(withAttributes: attributes)
-            guard size.width > 0, size.height > 0 else {
-                continue
-            }
-
-            let maxWidth = rect.width * 0.82
-            let scaleX = min(1, maxWidth / size.width)
-            let point = NSPoint(
-                x: rect.midX - size.width / 2,
-                y: rect.midY - size.height / 2
-            )
-
-            if scaleX < 1 {
-                NSGraphicsContext.saveGraphicsState()
-                let transform = NSAffineTransform()
-                transform.translateX(by: rect.midX, yBy: 0)
-                transform.scaleX(by: scaleX, yBy: 1)
-                transform.translateX(by: -rect.midX, yBy: 0)
-                transform.concat()
-                glyph.draw(at: point, withAttributes: attributes)
-                NSGraphicsContext.restoreGraphicsState()
-            } else {
-                glyph.draw(at: point, withAttributes: attributes)
-            }
-        }
-
-        NSGraphicsContext.restoreGraphicsState()
-
+    private static func makePixelAtlas(device: MTLDevice) -> MTLTexture {
+        let width = PixelGlyphFont.width
+        let height = PixelRainFont.atlasHeight
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
-            width: width,
-            height: height,
-            mipmapped: false
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
         )
-        descriptor.usage = [.shaderRead]
-
-        guard let texture = device.makeTexture(descriptor: descriptor),
-              let data = bitmap.bitmapData else {
-            fatalError("Unable to create glyph atlas texture")
+        descriptor.usage = .shaderRead
+        let texture = device.makeTexture(descriptor: descriptor)!
+        PixelRainFont.atlasTexels().withUnsafeBytes { bytes in
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                withBytes: bytes.baseAddress!, bytesPerRow: width * MemoryLayout<UInt32>.stride
+            )
         }
-
-        texture.replace(
-            region: MTLRegionMake2D(0, 0, width, height),
-            mipmapLevel: 0,
-            withBytes: data,
-            bytesPerRow: bitmap.bytesPerRow
-        )
-
         return texture
-    }
-
-    private static func initialPseudoRandomSeed() -> UInt64 {
-        let timestamp = UInt64(Date().timeIntervalSince1970 * 1_000_000_000)
-        let processID = UInt64(ProcessInfo.processInfo.processIdentifier)
-        return timestamp ^ (processID &* 0x9E3779B97F4A7C15)
     }
 }

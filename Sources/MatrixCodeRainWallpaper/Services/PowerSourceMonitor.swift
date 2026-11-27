@@ -1,6 +1,39 @@
 import Foundation
 import IOKit.ps
 
+struct PowerCheckRequests {
+    enum Completion {
+        case discard
+        case recheck
+        case apply
+    }
+
+    private var inFlight: UUID?
+    private var needsRefresh = false
+
+    mutating func begin() -> UUID? {
+        guard inFlight == nil else {
+            needsRefresh = true
+            return nil
+        }
+        let id = UUID()
+        inFlight = id
+        return id
+    }
+
+    mutating func finish(_ id: UUID) -> Completion {
+        guard inFlight == id else { return .discard }
+        let completion: Completion = needsRefresh ? .recheck : .apply
+        cancel()
+        return completion
+    }
+
+    mutating func cancel() {
+        inFlight = nil
+        needsRefresh = false
+    }
+}
+
 enum PowerSourceMonitor {
     final class Observation {
         private final class CallbackBox {

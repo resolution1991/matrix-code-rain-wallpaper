@@ -1,11 +1,30 @@
 import AppKit
 import CoreGraphics
+import IOKit.graphics
+import Metal
 
 final class WallpaperWindow: NSWindow {
+    let displayID: WallpaperDisplayID
+    private(set) var displayName: String
     private var rainView: MetalRainView?
 
-    init(screen: NSScreen, isPaused: Bool, settings: AppSettings) {
+    private static func nativePixelSize(for display: CGDirectDisplayID, screenSize: CGSize) -> CGSize? {
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(display, options) as? [CGDisplayMode],
+              let native = modes.filter({ $0.ioFlags & UInt32(kDisplayModeNativeFlag) != 0 }).max(by: {
+                  $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight
+              }) else { return nil }
+        let portrait = screenSize.height > screenSize.width
+        let swapAxes = portrait != (native.pixelHeight > native.pixelWidth)
+        return swapAxes ? CGSize(width: native.pixelHeight, height: native.pixelWidth)
+                        : CGSize(width: native.pixelWidth, height: native.pixelHeight)
+    }
+
+    init(screen: NSScreen, isPaused: Bool, settings: AppSettings, clockMosaic: ClockMosaic?, pool: SynchronizedRainRenderers?) {
         let frame = screen.frame
+        let id = WallpaperDisplayID(screen)
+        displayID = id
+        displayName = screen.localizedName
 
         super.init(
             contentRect: frame,
@@ -25,9 +44,12 @@ final class WallpaperWindow: NSWindow {
         isReleasedWhenClosed = false
         canHide = false
 
+        let display = id.number
         let view = MetalRainView(
             frame: NSRect(origin: .zero, size: frame.size),
-            settings: settings
+            settings: settings, clockMosaic: clockMosaic, pool: pool,
+            device: display.flatMap { CGDirectDisplayCopyCurrentMetalDevice($0) } ?? MTLCreateSystemDefaultDevice(),
+            nativePixelSize: display.flatMap { Self.nativePixelSize(for: $0, screenSize: frame.size) }
         )
         view.autoresizingMask = [.width, .height]
         contentView = view
@@ -46,8 +68,24 @@ final class WallpaperWindow: NSWindow {
         rainView?.resume()
     }
 
-    func updateVisualSettings(_ settings: AppSettings) {
-        rainView?.updateVisualSettings(settings)
+    func updateVisualSettings(_ settings: AppSettings, clockMosaic: ClockMosaic?, pool: SynchronizedRainRenderers?) {
+        rainView?.updateVisualSettings(settings, clockMosaic: clockMosaic, pool: pool)
+    }
+
+    func updateDisplay(_ screen: NSScreen, settings: AppSettings, clock: ClockMosaic?) {
+        displayName = screen.localizedName
+        if frame != screen.frame { setFrame(screen.frame, display: true) }
+        let display = displayID.number
+        rainView?.updateDisplay(
+            device: display.flatMap { CGDirectDisplayCopyCurrentMetalDevice($0) } ?? MTLCreateSystemDefaultDevice(),
+            nativePixelSize: display.flatMap { Self.nativePixelSize(for: $0, screenSize: screen.frame.size) },
+            settings: settings, clock: clock
+        )
+    }
+
+    override func close() {
+        rainView?.shutdown()
+        super.close()
     }
 
     func showWallpaper() {

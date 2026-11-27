@@ -1,24 +1,28 @@
-import AppKit
 import CoreGraphics
 import Foundation
 
 enum FullscreenCoverageMonitor {
-    static func areAllScreensCoveredByFullscreenWindows() -> Bool {
-        let screens = screenRectsInWindowCoordinates()
-        guard !screens.isEmpty else {
-            return false
-        }
-
+    static func fullyCoveredScreens(in screens: [CGRect]) -> Set<Int> {
+        guard !screens.isEmpty else { return [] }
         let windows = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] ?? []
+        return fullyCoveredScreens(in: screens, with: windows)
+    }
 
-        return screens.allSatisfy { screen in
-            windows.contains { windowInfo in
-                covers(screen: screen, with: windowInfo)
-            }
+    static func fullyCoveredScreens(in screens: [CGRect], with windows: [[String: Any]]) -> Set<Int> {
+        let ownerPID = ProcessInfo.processInfo.processIdentifier
+        let opaqueBounds = windows.compactMap { info -> CGRect? in
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner != ownerPID,
+                  info[kCGWindowAlpha as String] as? Double == 1,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: bounds)
         }
+        return Set(screens.indices.filter { index in
+            opaqueBounds.contains { $0.contains(screens[index]) }
+        })
     }
 
     /// Converts one *AppKit* screen frame into the WindowServer *global* coordinate
@@ -41,55 +45,5 @@ enum FullscreenCoverageMonitor {
             width: screenFrame.width,
             height: screenFrame.height
         )
-    }
-
-    private static func screenRectsInWindowCoordinates() -> [CGRect] {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else {
-            return []
-        }
-
-        let primaryBounds = CGDisplayBounds(CGMainDisplayID())
-        guard primaryBounds.width > 0, primaryBounds.height > 0 else {
-            return []
-        }
-
-        return screens.map { screen in
-            windowSpaceFrame(screenFrame: screen.frame, primaryDisplayBounds: primaryBounds)
-        }
-    }
-
-    static func covers(screen: CGRect, with windowInfo: [String: Any]) -> Bool {
-        guard
-            let layer = windowInfo[kCGWindowLayer as String] as? Int,
-            layer == 0,
-            let ownerPID = windowInfo[kCGWindowOwnerPID as String] as? pid_t,
-            ownerPID != ProcessInfo.processInfo.processIdentifier,
-            let boundsDictionary = windowInfo[kCGWindowBounds as String] as? NSDictionary,
-            let bounds = CGRect(dictionaryRepresentation: boundsDictionary)
-        else {
-            return false
-        }
-
-        if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0.05 {
-            return false
-        }
-
-        let intersection = screen.intersection(bounds)
-        guard !intersection.isNull, !intersection.isEmpty else {
-            return false
-        }
-
-        let screenArea = screen.width * screen.height
-        guard screenArea > 0 else {
-            return false
-        }
-
-        let coveredArea = intersection.width * intersection.height
-        let coverage = coveredArea / screenArea
-
-        return coverage >= 0.92
-            && bounds.width >= screen.width * 0.90
-            && bounds.height >= screen.height * 0.90
     }
 }

@@ -1,0 +1,15 @@
+Misaki Gothic No. 2 bitmap glyphs
+Original font by Num Kadoma (Little Limit): https://littlelimit.net/misaki.htm
+Upstream terms: https://littlelimit.net/font.htm
+
+The authors grant permission to use, copy, modify and redistribute these fonts for
+commercial and noncommercial purposes. The fonts are provided without warranty.
+
+The Unicode bitmap data is from Tamakichi's Arduino-misakiUTF16 conversion:
+https://github.com/Tamakichi/Arduino-misakiUTF16
+src/misakiUTF16FontData.h, Git blob d12ad1b5bc1d87de1ee8b835e601493bacddf4bc.
+The conversion is distributed under the same free-use terms as the font.
+
+Matrix Code Rain Wallpaper embeds 106 glyphs from this data. ASCII uses the
+full-width design where available. The rain also uses compact 5×5 and 6×6
+adaptations of this repertoire. No font installation is required.

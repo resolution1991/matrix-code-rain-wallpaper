@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let appDisplayName = "Matrix code rain wallpaper"
     private static let authorCredit = "by Algernon"
@@ -41,11 +42,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         action: #selector(toggleDigitalClock),
         keyEquivalent: ""
     )
+    private let syncRainItem = NSMenuItem(
+        title: "多屏同步雨景 / Sync Rain Across Displays",
+        action: #selector(toggleSynchronizedRain),
+        keyEquivalent: ""
+    )
     private let rainDensityItem = NSMenuItem(
         title: "雨滴密度 / Rain Density",
         action: nil,
         keyEquivalent: ""
     )
+    private let startSampleItem = NSMenuItem(title: "开始 30 秒采样 / Start 30s Sample",
+                                             action: #selector(startPerformanceSample), keyEquivalent: "")
+    private let copySampleItem = NSMenuItem(title: "复制最近报告 / Copy Last Report",
+                                            action: #selector(copyPerformanceReport), keyEquivalent: "")
+    private var sampleTimer: Timer?
+    private var lastReport: String?
     private var rainDensityItems: [RainDensity: NSMenuItem] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -54,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sampleTimer?.invalidate()
+        PerformanceCapture.active = nil
         wallpaperController.stop()
     }
 
@@ -79,6 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pauseWhenFullscreenItem.target = self
         pauseWhenOnBatteryItem.target = self
         showDigitalClockItem.target = self
+        syncRainItem.target = self
         configureRainDensityMenu()
 
         menu.addItem(appNameItem)
@@ -91,7 +106,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(pauseWhenOnBatteryItem)
         menu.addItem(.separator())
         menu.addItem(showDigitalClockItem)
+        menu.addItem(syncRainItem)
         menu.addItem(rainDensityItem)
+        menu.addItem(.separator())
+        let sampleItem = NSMenuItem(title: "性能采样 / Performance", action: nil, keyEquivalent: "")
+        let sampleMenu = NSMenu()
+        sampleMenu.autoenablesItems = false
+        startSampleItem.target = self
+        copySampleItem.target = self
+        copySampleItem.isEnabled = false
+        sampleMenu.addItem(startSampleItem)
+        sampleMenu.addItem(copySampleItem)
+        sampleItem.submenu = sampleMenu
+        menu.addItem(sampleItem)
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出 / Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
@@ -129,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func togglePauseWhenFullscreen() {
         var settings = wallpaperController.settings
-        settings.pauseWhenAllScreensAreFullscreen.toggle()
+        settings.pauseWhenFullscreen.toggle()
         wallpaperController.updateSettings(settings)
         updateMenuItems()
     }
@@ -144,6 +171,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleDigitalClock() {
         var settings = wallpaperController.settings
         settings.showsDigitalClock.toggle()
+        wallpaperController.updateSettings(settings)
+        updateMenuItems()
+    }
+
+    @objc private func toggleSynchronizedRain() {
+        var settings = wallpaperController.settings
+        settings.synchronizesRain.toggle()
         wallpaperController.updateSettings(settings)
         updateMenuItems()
     }
@@ -164,6 +198,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMenuItems()
     }
 
+    private var sampleConfiguration: String {
+        let settings = wallpaperController.settings
+        let screens = NSScreen.screens.map { screen in
+            let size = screen.frame.size
+            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            return "\(screen.localizedName) [\(id?.stringValue ?? "?")] \(Int(size.width))×\(Int(size.height)) pt @\(screen.backingScaleFactor)×"
+        }.sorted().joined(separator: ", ")
+        let options = [settings.synchronizesRain ? "同步雨景" : "独立雨景",
+                       "密度 " + settings.rainDensity.rawValue, settings.showsDigitalClock ? "时钟开" : "时钟关"]
+        return options.joined(separator: " · ") + "\n屏幕  " + screens
+    }
+
+    @objc private func startPerformanceSample() {
+        guard PerformanceCapture.active == nil else { return }
+        let capture = PerformanceCapture(configuration: sampleConfiguration)
+        capture.updatePlayback(wallpaperController.displayPlayback, at: capture.started)
+        PerformanceCapture.active = capture
+        capture.sampleMemory(configuration: capture.configuration)
+        startSampleItem.isEnabled = false
+        startSampleItem.title = "采样中 / Sampling…"
+        let timer = Timer(timeInterval: 1, target: self, selector: #selector(sampleTick), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
+        sampleTimer = timer
+    }
+
+    @objc private func sampleTick() {
+        guard let capture = PerformanceCapture.active else { return }
+        let now = CACurrentMediaTime()
+        capture.sampleMemory(configuration: sampleConfiguration)
+        guard now - capture.started >= PerformanceCapture.duration else { return }
+        PerformanceCapture.active = nil
+        sampleTimer?.invalidate()
+        sampleTimer = nil
+        // Give in-flight presentations a chance to supply their actual display timestamps.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.lastReport = capture.report(ended: now)
+            self.copySampleItem.isEnabled = true
+            self.startSampleItem.title = "开始 30 秒采样 / Start 30s Sample"
+            self.startSampleItem.isEnabled = true
+        }
+    }
+
+    @objc private func copyPerformanceReport() {
+        guard let lastReport else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lastReport, forType: .string)
+    }
+
     @objc private func quit() {
         NSApplication.shared.terminate(nil)
     }
@@ -177,9 +260,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launchAtLoginItem.title = launchAtLoginTitle(for: settings)
         launchAtLoginItem.state = settings.launchAtLogin ? .on : .off
 
-        pauseWhenFullscreenItem.state = settings.pauseWhenAllScreensAreFullscreen ? .on : .off
+        pauseWhenFullscreenItem.state = settings.pauseWhenFullscreen ? .on : .off
         pauseWhenOnBatteryItem.state = settings.pauseWhenOnBattery ? .on : .off
         showDigitalClockItem.state = settings.showsDigitalClock ? .on : .off
+        syncRainItem.state = settings.synchronizesRain ? .on : .off
 
         for (density, item) in rainDensityItems {
             item.state = density == settings.rainDensity ? .on : .off

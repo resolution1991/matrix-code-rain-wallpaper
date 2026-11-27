@@ -22,11 +22,11 @@ struct FullscreenCoverageMonitorGeometryTests {
         #expect(abs(a.height - b.height) < 0.001)
     }
 
-    private func windowInfo(bounds: CGRect, layer: Int = 0, pid: pid_t = 4242) -> [String: Any] {
+    private func windowInfo(bounds: CGRect, layer: Int = 0, pid: pid_t = 4242, alpha: Double = 1) -> [String: Any] {
         [
             kCGWindowLayer as String: layer,
             kCGWindowOwnerPID as String: pid,
-            kCGWindowAlpha as String: 1.0,
+            kCGWindowAlpha as String: alpha,
             kCGWindowBounds as String: NSDictionary(dictionary: [
                 "X": bounds.minX,
                 "Y": bounds.minY,
@@ -38,8 +38,8 @@ struct FullscreenCoverageMonitorGeometryTests {
 
     private func assertCovers(_ screenFrame: CGRect, windowBounds: CGRect, expected: Bool) {
         let screen = convert(screenFrame)
-        let result = FullscreenCoverageMonitor.covers(screen: screen, with: windowInfo(bounds: windowBounds))
-        #expect(result == expected)
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(in: [screen], with: [windowInfo(bounds: windowBounds)])
+        #expect(covered.contains(0) == expected)
     }
 
     @Test("Single display maps fullscreen to itself")
@@ -93,10 +93,67 @@ struct FullscreenCoverageMonitorGeometryTests {
     func ownProcessIsExcluded() {
         let screen = convert(main)
         let own = ProcessInfo.processInfo.processIdentifier
-        let result = FullscreenCoverageMonitor.covers(
-            screen: screen,
-            with: windowInfo(bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080), pid: own)
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [screen],
+            with: [windowInfo(bounds: screen, pid: own)]
         )
-        #expect(result == false)
+        #expect(covered.isEmpty)
+    }
+
+    @Test func reportsOnlyTheFullyCoveredOutput() {
+        let secondary = convert(CGRect(x: 0, y: main.height, width: 1920, height: 1080))
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [convert(main), secondary], with: [windowInfo(bounds: secondary)]
+        )
+        let policy = WallpaperPausePolicy(manual: false, battery: false, displaySleep: false)
+        #expect(covered == [1])
+        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: false) == nil)
+        #expect(policy.reason(fullyCovered: covered.contains(1), isVisible: false) == .fullscreen)
+        #expect(policy.reason(fullyCovered: covered.contains(1), isVisible: true) == nil)
+    }
+
+    @Test func nearFullscreenAndTranslucentWindowsNeverQualify() {
+        let screens = [convert(main), convert(main.offsetBy(dx: main.width, dy: 0))]
+        let windows = [
+            windowInfo(bounds: screens[0].insetBy(dx: 0, dy: 16)),
+            windowInfo(bounds: screens[1], alpha: 0.25)
+        ]
+        for index in screens.indices {
+            #expect(FullscreenCoverageMonitor.fullyCoveredScreens(in: [screens[index]], with: [windows[index]]).isEmpty)
+        }
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(in: screens, with: windows).isEmpty)
+    }
+
+    @Test func fullOpaqueCoveragePausesOnlyWhileWallpaperIsInvisible() {
+        let screen = convert(main)
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(in: [screen], with: [windowInfo(bounds: screen)])
+        let policy = WallpaperPausePolicy(manual: false, battery: false, displaySleep: false)
+        #expect(covered == [0])
+        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: false) == .fullscreen)
+        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: true) == nil)
+    }
+
+    @Test func globalPauseReasonsAlsoApplyToAVisibleDisplay() {
+        let manual = WallpaperPausePolicy(manual: true, battery: false, displaySleep: false)
+        let battery = WallpaperPausePolicy(manual: true, battery: true, displaySleep: false)
+        let asleep = WallpaperPausePolicy(manual: true, battery: true, displaySleep: true)
+        #expect(manual.reason(fullyCovered: false, isVisible: true) == .manual)
+        #expect(battery.reason(fullyCovered: false, isVisible: true) == .battery)
+        #expect(asleep.reason(fullyCovered: false, isVisible: true) == .displaySleep)
+    }
+
+    @Test func fullscreenPreferenceKeepsItsExistingSavedValue() throws {
+        let name = "FullscreenTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let key = "settings.pauseWhenAllScreensAreFullscreen"
+        defer { defaults.removePersistentDomain(forName: name) }
+
+        #expect(SettingsStore.load(from: defaults).pauseWhenFullscreen)
+        defaults.set(false, forKey: key)
+        var settings = SettingsStore.load(from: defaults)
+        #expect(!settings.pauseWhenFullscreen)
+        settings.pauseWhenFullscreen = true
+        SettingsStore.save(settings, to: defaults)
+        #expect(defaults.bool(forKey: key))
     }
 }

@@ -17,8 +17,9 @@ enum RainDensity: String, CaseIterable {
 
 struct AppSettings: Equatable {
     var launchAtLogin = false
-    var pauseWhenAllScreensAreFullscreen = true
+    var pauseWhenFullscreen = true
     var pauseWhenOnBattery = false
     var showsDigitalClock = true
+    var synchronizesRain = true
     var rainDensity: RainDensity = .medium
 }
