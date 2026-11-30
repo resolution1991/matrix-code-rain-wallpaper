@@ -13,37 +13,46 @@ enum FullscreenCoverageMonitor {
 
     static func fullyCoveredScreens(in screens: [CGRect], with windows: [[String: Any]]) -> Set<Int> {
         let ownerPID = ProcessInfo.processInfo.processIdentifier
-        let opaqueBounds = windows.compactMap { info -> CGRect? in
-            guard info[kCGWindowLayer as String] as? Int == 0,
+        let normalLevel = Int(CGWindowLevelForKey(.normalWindow))
+        let opaqueWindows = windows.compactMap { info -> (bounds: CGRect, level: Int)? in
+            guard let level = info[kCGWindowLayer as String] as? Int, level >= normalLevel,
                   let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner != ownerPID,
                   info[kCGWindowAlpha as String] as? Double == 1,
-                  let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
-            return CGRect(dictionaryRepresentation: bounds)
+                  let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+            return (bounds, level)
         }
         return Set(screens.indices.filter { index in
-            opaqueBounds.contains { $0.contains(screens[index]) }
+            let area = screens[index]
+            guard !area.isEmpty else { return false }
+            // A raised media window can cover the whole display. Adjacent ordinary
+            // windows may also cover it together, with the Dock left out of the union.
+            if opaqueWindows.contains(where: { $0.bounds.contains(area) }) { return true }
+            let coverage = CGMutablePath()
+            for (bounds, level) in opaqueWindows where level == normalLevel {
+                let overlap = area.intersection(bounds)
+                if !overlap.isEmpty { coverage.addRect(overlap) }
+            }
+            guard coverage.boundingBoxOfPath.contains(area) else { return false }
+            return CGPath(rect: area, transform: nil).subtracting(coverage, using: .winding).isEmpty
         })
     }
 
-    /// Converts one *AppKit* screen frame into the WindowServer *global* coordinate
-    /// space used by `CGWindowListCopyWindowInfo` (`kCGWindowBounds`).
-    ///
-    /// The WindowServer global space has its origin at the TOP-LEFT of the PRIMARY
-    /// (menu-bar) display, with y increasing downward. `CGDisplayBounds(CGMainDisplayID())`
-    /// is expressed in that same space, so it is the correct anchor. AppKit screen
-    /// frames use a bottom-left origin on the same primary display, so each frame only
-    /// needs a vertical flip about the primary display's height; the x axis is already
-    /// aligned horizontally.
-    ///
-    /// Anchoring at the union of *all* screens (the previous approach) produced a
-    /// different space whenever a secondary display extended above or to the left of
-    /// the primary display, which made the fullscreen-coverage comparison fail there.
-    static func windowSpaceFrame(screenFrame: CGRect, primaryDisplayBounds: CGRect) -> CGRect {
-        CGRect(
+    /// WindowServer uses a top-left origin on the primary display, even when a
+    /// secondary display extends above or to the left of it.
+    static func windowSpaceFrame(
+        screenFrame: CGRect, primaryDisplayBounds: CGRect, visibleFrame: CGRect? = nil, safeAreaTop: CGFloat = 0
+    ) -> CGRect {
+        // The menu bar and camera housing share the top strip. Keep the full width
+        // and bottom edge even when the Dock reduces visibleFrame.
+        let visibleTopInset = screenFrame.maxY - (visibleFrame?.maxY ?? screenFrame.maxY)
+        let reservedTop = max(0, safeAreaTop, visibleTopInset).rounded(.up)
+        let top = reservedTop < screenFrame.height ? reservedTop : 0
+        return CGRect(
             x: screenFrame.minX - primaryDisplayBounds.minX,
-            y: primaryDisplayBounds.height - screenFrame.maxY,
+            y: primaryDisplayBounds.height - screenFrame.maxY + top,
             width: screenFrame.width,
-            height: screenFrame.height
+            height: screenFrame.height - top
         )
     }
 }

@@ -1,6 +1,6 @@
 # Matrix code rain wallpaper
 
-当前版本 / Current version **0.7.0**
+当前版本 / Current version **0.7.2**
 
 ## 中文
 
@@ -21,7 +21,7 @@
 
 「多屏同步雨景」默认开启。同一 GPU 上的屏幕共享雨景和时钟画面，各屏按整像素从中心取景，时钟按共同可见区域居中。可在菜单栏关闭同步，让各屏独立播放。应用会保存选择。仅有一块屏幕的 GPU 直接绘制画面。
 
-开启「全屏自动暂停」后，壁纸在被不透明全屏窗口完全遮住时暂停。多屏环境下各屏独立判断，重新可见的屏幕会跟上当前的同步雨景。
+开启「全屏自动暂停」后，不透明窗口铺满某块屏幕从菜单栏或刘海下缘到屏幕底部的整块区域时，该屏壁纸自动停绘。普通最大化窗口、并排铺满的窗口和原生全屏均可触发。露出这块区域后，该屏会跟上当前的同步雨景。
 
 可在菜单栏选择「性能采样 → 开始 30 秒采样」，结束后选择「复制最近报告」。报告列出每屏的播放时长、暂停原因和时长，并以该屏播放时段计算帧率及帧间隔 P95。报告也包含 GPU 命令耗时、绘制次数、进程内存占用和本次启动以来的内存峰值。比较独立和同步播放时，让两个桌面都可见，使用相同的屏幕、密度、时钟和供电设置。
 
@@ -30,6 +30,14 @@
 复古点阵使用内置的美咲 Gothic 第 2 字模，覆盖 46 个基础片假名、24 个希腊大写字母、26 个英文大写字母和 10 个阿拉伯数字。[片假名与希腊字母对照](Documentation/pixel-kana-greek.png)
 
 每块屏幕使用短边约 720 像素或更小的画布，以整数倍率显示。macOS 以高于面板分辨率的尺寸合成桌面时，应用按面板的像素网格对齐每个点阵像素。例如原生 4K 屏以 1280×720 绘制，1080p 屏以 960×540 绘制。雨列按下落速度使用 5×5、6×6 或 7×7 的原生点阵，快列的字更大、更亮。同列相邻字格留出 2 个画布像素。时钟的每个亮起单元由 3×3 个字符组成，前景字按原生字号或整倍尺寸绘制，常用画布尺寸带有淡绿色光晕。窄画布优先使用较小的原生字模。
+
+### 0.7.2 更新
+
+- 普通窗口铺满一块屏幕顶栏下方的区域时，该屏壁纸自动停绘，露出后恢复。
+
+### 0.7.1 更新
+
+- 修复带刘海内屏进入原生全屏时的自动暂停。系统为摄像头留出的区域纳入逐屏判断。
 
 ### 0.7.0 更新
 
@@ -89,7 +97,7 @@ dist/Matrix code rain wallpaper.app
 
 **Sync Rain Across Displays** is on by default. Displays on the same GPU use centered, whole-pixel crops of a shared rain and clock frame. The clock fits the common visible area. Turn off sync in the menu bar for independent playback. The app remembers the choice. A GPU with one display draws directly to it.
 
-With **Pause in Full Screen** enabled, each wallpaper pauses when fully obscured by an opaque fullscreen window. When it becomes visible, it rejoins the current synchronized scene.
+With **Pause in Full Screen** enabled, a display pauses when opaque windows cover its full width from below the menu bar or camera housing to the bottom edge. Maximized, tiled, and native fullscreen windows can trigger this. Once part of the area is exposed, the display rejoins the synchronized scene.
 
 Select **Performance → Start 30s Sample**, then **Copy Last Report**. The report lists playback time and pause durations by reason for each display, with presented FPS and P95 frame intervals measured during playback. It also includes Metal workload counts and timings, sampled process footprint and its peak since launch. To compare synchronized and independent playback, keep both desktops visible with the same density, clock and power settings.
 
@@ -98,6 +106,14 @@ Select **Performance → Start 30s Sample**, then **Copy Last Report**. The repo
 The built-in 8×8 Misaki Gothic No. 2 font covers all 46 katakana and 24 uppercase Greek letters in the repertoire. [Glyph reference sheet](Documentation/pixel-kana-greek.png)
 
 Each display uses an integer-scaled canvas with a short edge of about 720 pixels or less. When macOS renders the desktop above the panel's native resolution, the app aligns the canvas dots to the panel grid. A native 4K mode uses a 1280×720 canvas and a 1080p mode uses 960×540. Rain columns draw native 5×5, 6×6, or 7×7 bitmaps, with larger and brighter glyphs in faster columns and a two-pixel gap between glyphs. Each lit clock cell contains a 3×3 character cluster. The clock draws its foreground at native size or an integer multiple, with a faint green glow at typical canvas sizes. Narrow canvases use compact bitmaps where they fit.
+
+### What's New in 0.7.2
+
+- Wallpaper pauses independently on each display when windows fill the area below the menu bar, and resumes when part of that area is exposed.
+
+### What's New in 0.7.1
+
+- Fullscreen pause now accounts for the camera housing on built-in displays.
 
 ### What's New in 0.7.0
 

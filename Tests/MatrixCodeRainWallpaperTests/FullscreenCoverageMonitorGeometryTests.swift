@@ -107,9 +107,46 @@ struct FullscreenCoverageMonitorGeometryTests {
         )
         let policy = WallpaperPausePolicy(manual: false, battery: false, displaySleep: false)
         #expect(covered == [1])
-        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: false) == nil)
-        #expect(policy.reason(fullyCovered: covered.contains(1), isVisible: false) == .fullscreen)
-        #expect(policy.reason(fullyCovered: covered.contains(1), isVisible: true) == nil)
+        #expect(policy.reason(fullyCovered: covered.contains(0)) == nil)
+        #expect(policy.reason(fullyCovered: covered.contains(1)) == .fullscreen)
+    }
+
+    @Test func aWindowBelowTheNotchAndMenuBarPausesOnlyItsDisplay() {
+        let builtIn = CGRect(x: 0, y: 0, width: 1710, height: 1107)
+        let external = CGRect(x: -2048, y: 288, width: 2048, height: 1152)
+        let content = FullscreenCoverageMonitor.windowSpaceFrame(
+            screenFrame: builtIn, primaryDisplayBounds: builtIn,
+            visibleFrame: CGRect(x: 0, y: 0, width: 1710, height: 1073), safeAreaTop: 33.5
+        )
+        let externalFrame = FullscreenCoverageMonitor.windowSpaceFrame(
+            screenFrame: external, primaryDisplayBounds: builtIn
+        )
+        let nativeWindow = CGRect(x: 0, y: 34, width: 1710, height: 1073)
+
+        #expect(content == nativeWindow)
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [content, externalFrame], with: [windowInfo(bounds: nativeWindow)]
+        )
+        let policy = WallpaperPausePolicy(manual: false, battery: false, displaySleep: false)
+        #expect(covered == [0])
+        #expect(policy.reason(fullyCovered: covered.contains(0)) == .fullscreen)
+        #expect(policy.reason(fullyCovered: covered.contains(1)) == nil)
+    }
+
+    @Test func fullscreenSafeAreaAbovePrimaryRetainsItsGlobalPosition() {
+        let secondary = CGRect(x: -1710, y: main.height, width: 1710, height: 1107)
+        let content = FullscreenCoverageMonitor.windowSpaceFrame(
+            screenFrame: secondary, primaryDisplayBounds: main, visibleFrame: secondary, safeAreaTop: 33.5
+        )
+        #expect(content == CGRect(x: -1710, y: -1073, width: 1710, height: 1073))
+
+        let partial = content.insetBy(dx: 0, dy: 1)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [content], with: [windowInfo(bounds: partial)]
+        ).isEmpty)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [content], with: [windowInfo(bounds: content, alpha: 0.25)]
+        ).isEmpty)
     }
 
     @Test func nearFullscreenAndTranslucentWindowsNeverQualify() {
@@ -124,22 +161,57 @@ struct FullscreenCoverageMonitorGeometryTests {
         #expect(FullscreenCoverageMonitor.fullyCoveredScreens(in: screens, with: windows).isEmpty)
     }
 
-    @Test func fullOpaqueCoveragePausesOnlyWhileWallpaperIsInvisible() {
-        let screen = convert(main)
-        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(in: [screen], with: [windowInfo(bounds: screen)])
-        let policy = WallpaperPausePolicy(manual: false, battery: false, displaySleep: false)
+    @Test func externalDisplayExcludesTheMenuBarAndKeepsTheOtherEdges() {
+        let external = CGRect(x: -2048, y: 288, width: 2048, height: 1152)
+        let reducedByDock = CGRect(x: -1998, y: 336, width: 1998, height: 1074)
+        let area = FullscreenCoverageMonitor.windowSpaceFrame(
+            screenFrame: external, primaryDisplayBounds: CGRect(x: 0, y: 0, width: 1710, height: 1107),
+            visibleFrame: reducedByDock
+        )
+        #expect(area == CGRect(x: -2048, y: -303, width: 2048, height: 1122))
+        let covered = FullscreenCoverageMonitor.fullyCoveredScreens(in: [area], with: [windowInfo(bounds: area)])
         #expect(covered == [0])
-        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: false) == .fullscreen)
-        #expect(policy.reason(fullyCovered: covered.contains(0), isVisible: true) == nil)
+        let windowAboveDock = CGRect(x: area.minX, y: area.minY, width: area.width, height: area.height - 48)
+        let dockBounds = CGRect(x: area.minX, y: windowAboveDock.maxY, width: area.width, height: 48)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: windowAboveDock), windowInfo(bounds: dockBounds, layer: 20)]
+        ).isEmpty)
     }
 
-    @Test func globalPauseReasonsAlsoApplyToAVisibleDisplay() {
+    @Test func tiledOpaqueWindowsMustCoverTheEntireArea() {
+        let area = CGRect(x: 0, y: 34, width: 1710, height: 1073)
+        let left = CGRect(x: 0, y: 34, width: 855, height: 1073)
+        let right = CGRect(x: 855, y: 34, width: 855, height: 1073)
+        let narrowLeft = CGRect(x: 0, y: 34, width: 854, height: 1073)
+        let overlappingLeft = CGRect(x: 0, y: 34, width: 880, height: 1073)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: left), windowInfo(bounds: right)]
+        ) == [0])
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: overlappingLeft), windowInfo(bounds: right)]
+        ) == [0])
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: narrowLeft), windowInfo(bounds: right)]
+        ).isEmpty)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: left), windowInfo(bounds: right, alpha: 0.25)]
+        ).isEmpty)
+    }
+
+    @Test func aRaisedMediaWindowCanCoverTheArea() {
+        let area = CGRect(x: 0, y: 34, width: 1710, height: 1073)
+        #expect(FullscreenCoverageMonitor.fullyCoveredScreens(
+            in: [area], with: [windowInfo(bounds: area, layer: 101)]
+        ) == [0])
+    }
+
+    @Test func globalPauseReasonsAlsoApplyToAnUncoveredDisplay() {
         let manual = WallpaperPausePolicy(manual: true, battery: false, displaySleep: false)
         let battery = WallpaperPausePolicy(manual: true, battery: true, displaySleep: false)
         let asleep = WallpaperPausePolicy(manual: true, battery: true, displaySleep: true)
-        #expect(manual.reason(fullyCovered: false, isVisible: true) == .manual)
-        #expect(battery.reason(fullyCovered: false, isVisible: true) == .battery)
-        #expect(asleep.reason(fullyCovered: false, isVisible: true) == .displaySleep)
+        #expect(manual.reason(fullyCovered: false) == .manual)
+        #expect(battery.reason(fullyCovered: false) == .battery)
+        #expect(asleep.reason(fullyCovered: false) == .displaySleep)
     }
 
     @Test func fullscreenPreferenceKeepsItsExistingSavedValue() throws {

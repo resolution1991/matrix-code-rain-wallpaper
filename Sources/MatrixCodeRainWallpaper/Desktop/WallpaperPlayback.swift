@@ -37,8 +37,8 @@ struct WallpaperPausePolicy {
         return nil
     }
 
-    func reason(fullyCovered: Bool, isVisible: Bool) -> WallpaperPauseReason? {
-        globalReason ?? (fullyCovered && !isVisible ? .fullscreen : nil)
+    func reason(fullyCovered: Bool) -> WallpaperPauseReason? {
+        globalReason ?? (fullyCovered ? .fullscreen : nil)
     }
 }
 

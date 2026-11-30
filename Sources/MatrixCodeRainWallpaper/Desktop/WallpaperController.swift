@@ -167,14 +167,16 @@ final class WallpaperController: NSObject {
 
         installFullscreenNotificationObservers()
 
+        // Resizing a window can cover or reveal wallpaper below the menu bar
+        // without changing AppKit's occlusion state for the whole window.
         let timer = Timer(
-            timeInterval: 8,
+            timeInterval: 1,
             target: self,
             selector: #selector(fullscreenStateMayHaveChanged),
             userInfo: nil,
             repeats: true
         )
-        timer.tolerance = 2
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         fullscreenCheckTimer = timer
     }
@@ -259,7 +261,10 @@ final class WallpaperController: NSObject {
         let screens = primary.width > 0 && primary.height > 0 ? NSScreen.screens : []
         let ids = screens.map(WallpaperDisplayID.init)
         let frames = screens.map {
-            FullscreenCoverageMonitor.windowSpaceFrame(screenFrame: $0.frame, primaryDisplayBounds: primary)
+            FullscreenCoverageMonitor.windowSpaceFrame(
+                screenFrame: $0.frame, primaryDisplayBounds: primary,
+                visibleFrame: $0.visibleFrame, safeAreaTop: $0.safeAreaInsets.top
+            )
         }
 
         let checkID = UUID()
@@ -309,10 +314,7 @@ final class WallpaperController: NSObject {
         var playback: [WallpaperDisplayID: WallpaperDisplayPlayback] = [:]
         var pausedWindows: [WallpaperWindow] = []
         for (id, window) in windows {
-            let reason = policy.reason(
-                fullyCovered: fullyCoveredScreens.contains(id),
-                isVisible: window.occlusionState.contains(.visible)
-            )
+            let reason = policy.reason(fullyCovered: fullyCoveredScreens.contains(id))
             playback[id] = WallpaperDisplayPlayback(name: window.displayName, pauseReason: reason)
             if reason != nil { pausedWindows.append(window) }
             else { window.resumeAnimation() }
@@ -366,7 +368,6 @@ final class WallpaperController: NSObject {
         guard settings.pauseWhenFullscreen, !isPausedForDisplaySleep,
               let window = notification.object as? WallpaperWindow,
               windows[window.displayID] === window else { return }
-        applyPauseState()
         scheduleFullscreenStateUpdate()
     }
 
