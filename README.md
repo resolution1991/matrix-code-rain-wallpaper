@@ -176,3 +176,9 @@ Local build output, packaged applications, performance samples, and rollback sna
 ## Author
 
 Designed, iterated, optimized, and packaged by **Algernon** with assistance from **Codex**, OpenAI's coding agent.
+
+## 许可证
+
+本项目中由维护者享有版权的原创内容采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 许可。维护者不授权 Anthropic 及协议第 2 条定义的其他排除方抓取、训练或以其他方式使用这些内容。第三方代码、字体、数据及其他材料沿用各自的许可。
+
+Original material owned by the maintainer is licensed under [MITNC-1.0](LICENSE), which excludes Anthropic and other parties defined in Section 2. Third-party materials retain their own licenses, including the [Misaki font](Packaging/Misaki-Font-License.txt).
